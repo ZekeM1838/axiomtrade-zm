@@ -268,6 +268,37 @@ buying is being the last buyer while informed flow exits; `trades_1m` agrees (-1
 `buy_accel` and `reserve_flow_gap` both flip sign out of sample and are not entry signals.
 Keep `reserve_flow_gap` as the data-integrity check it was built to be.
 
+## 9d. Fading the decay: real as a price move, unavailable as a trade
+
+**MEASURED 2026-09-21** on 4,371 sampled entries (forward price only, no costs, no exit
+rules). The short side of our own entry instants:
+
+| horizon | short mean, training | short mean, held out | win | token doubles |
+|---|---|---|---|---|
+| 30 s | -1.7% | +3.4% | 47% | 0.5% |
+| 60 s | -0.8% | +4.1% | 50% | 1.4% |
+| 120 s | -0.5% | +7.8% | 58% | 2.6% |
+| 300 s | **+7.0%** | **+15.7%** | 65% | 4.7% |
+
+This is the first quantity measured on this tape that is positive in BOTH periods. It still
+does not clear the ~15% friction floor in training, and only matches it held out, before any
+borrow or funding cost — and ~5% of these tokens double inside five minutes, where a short
+loses more than its stake.
+
+**The blocker is the venue, not the signal.** These are mints minutes old:
+- Jupiter Perps is an LP-pool model capped at five markets (BTC, ETH, SOL, plus stables).
+- Drift lists 30+ established alt and memecoin markets, none of them a mint from this hour.
+- Spot shorting needs the token in hand, and the only way to hold it is to buy it, which is
+  the long this tape says loses.
+- **One-sided LP provisioning is backwards for this thesis**: on a constant-product pool an LP
+  accumulates the falling asset. It pays fees while ending up long the token that collapsed —
+  it wins only if price returns to the range, which is exactly what the decay says it does not.
+- Hedging with a correlated major does not work: a -45% idiosyncratic collapse has almost no
+  correlation with SOL.
+
+**Revisit if** a venue ever lists new mints for shorting, or a borrow market appears. The edge
+is already quantified above, so that becomes an execution question rather than a research one.
+
 ## 10. The execution relay's browser: the bot's own Chrome window
 
 **What:** The design's order path (Phase 1 step 8) drives a logged-in Chrome over CDP

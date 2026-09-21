@@ -57,6 +57,9 @@ impl Default for StudyParams {
     }
 }
 
+/// Horizons the forward price path is read at.
+pub const FORWARD_HORIZONS_MS: [i64; 4] = [30_000, 60_000, 120_000, 300_000];
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sample {
     pub pair: String,
@@ -66,6 +69,12 @@ pub struct Sample {
     pub net_pct: f64,
     /// The same trade before friction: the left-hand side of `E[R] > F_total`.
     pub gross_pct: f64,
+    /// The pool's price at `t + h` over its price at `t`, for each of
+    /// [`FORWARD_HORIZONS_MS`], with no costs and no exit rules. **Outcome
+    /// data, never a feature**: it is the future, and the gate must never see
+    /// it. `-1.0` where liquidity was pulled before the horizon, `None` where
+    /// the recorder was not running to see it.
+    pub forward: Vec<Option<f64>>,
     pub exit_reason: &'static str,
 }
 
@@ -120,12 +129,29 @@ fn sample_pair(
         let fresh = known > 0 && t + cfg.sim.latency_ms - tape.trades[known - 1].0 <= p.max_mark_age_ms;
         if fresh && cov.covers((t - p.lookback_ms).max(first), t + cfg.sim.latency_ms) {
             if let Some(trade) = simulate_entry_at(tape, t, cfg, cov).filter(|tr| !tr.cut_by_gap) {
+                let entry_px = tape.trades[known - 1].1.price_sol;
+                let removed = tape.liquidity_removed_at();
+                let forward = FORWARD_HORIZONS_MS
+                    .iter()
+                    .map(|&h| {
+                        let at = t + h;
+                        if removed.is_some_and(|r| r <= at) {
+                            return Some(-1.0);
+                        }
+                        if !cov.covers(t, at) {
+                            return None;
+                        }
+                        let i = tape.trades.partition_point(|(recv, _)| *recv <= at);
+                        (i > 0 && entry_px > 0.0).then(|| tape.trades[i - 1].1.price_sol / entry_px - 1.0)
+                    })
+                    .collect();
                 out.push(Sample {
                     pair: tape.pair_address.clone(),
                     t,
                     features: compute(tape, meta, kol, t),
                     net_pct: trade.net_pct(),
                     gross_pct: trade.gross_pct(),
+                    forward,
                     exit_reason: trade.final_reason(),
                 });
             }
@@ -381,6 +407,10 @@ pub fn to_csv(samples: &[Sample]) -> String {
         s.push(',');
         s.push_str(name);
     }
+    s.push_str(",gross_pct");
+    for h in FORWARD_HORIZONS_MS {
+        s.push_str(&format!(",fwd_{}s", h / 1000));
+    }
     s.push_str(",net_pct,exit_reason\n");
     for x in samples {
         s.push_str(&format!("{},{}", x.pair, x.t));
@@ -393,6 +423,13 @@ pub fn to_csv(samples: &[Sample]) -> String {
         for (_, v) in &x.features.categorical {
             s.push(',');
             s.push_str(&v.replace(',', " "));
+        }
+        s.push_str(&format!(",{:.4}", x.gross_pct * 100.0));
+        for f in &x.forward {
+            s.push(',');
+            if let Some(v) = f {
+                s.push_str(&format!("{:.4}", v * 100.0));
+            }
         }
         s.push_str(&format!(",{:.4},{}\n", x.net_pct * 100.0, x.exit_reason));
     }
@@ -412,6 +449,7 @@ mod tests {
             // Friction of roughly 15% of the clip, so a fixture's gross sits
             // where a real trade's does relative to its net.
             gross_pct: net + 0.15,
+            forward: vec![None; FORWARD_HORIZONS_MS.len()],
             exit_reason: "hard_stop",
         }
     }
@@ -541,6 +579,7 @@ mod tests {
             // Friction of roughly 15% of the clip, so a fixture's gross sits
             // where a real trade's does relative to its net.
             gross_pct: net + 0.15,
+            forward: vec![None; FORWARD_HORIZONS_MS.len()],
             exit_reason: "hard_stop",
         }
     }
