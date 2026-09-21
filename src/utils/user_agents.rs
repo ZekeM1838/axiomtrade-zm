@@ -149,19 +149,22 @@ pub fn parse_browser_info(user_agent: &str) -> BrowserInfo {
         is_mobile: false,
     };
     
-    // Detect platform
-    if user_agent.contains("Windows NT") {
+    // Detect platform. ORDER MATTERS: an iPhone's user-agent says
+    // "CPU iPhone OS 17_6_1 like Mac OS X", and an Android one can carry
+    // "Linux", so the specific devices are tested before the desktop families
+    // they name. Testing macOS first reported every iPhone as a Mac.
+    if user_agent.contains("iPhone") || user_agent.contains("iPad") || user_agent.contains("iPod") {
+        info.platform = "iOS".to_string();
+        info.is_mobile = true;
+    } else if user_agent.contains("Android") {
+        info.platform = "Android".to_string();
+        info.is_mobile = true;
+    } else if user_agent.contains("Windows NT") {
         info.platform = "Windows".to_string();
     } else if user_agent.contains("Macintosh") || user_agent.contains("Mac OS X") {
         info.platform = "macOS".to_string();
     } else if user_agent.contains("Linux") {
         info.platform = "Linux".to_string();
-    } else if user_agent.contains("Android") {
-        info.platform = "Android".to_string();
-        info.is_mobile = true;
-    } else if user_agent.contains("iPhone") || user_agent.contains("iPad") {
-        info.platform = "iOS".to_string();
-        info.is_mobile = true;
     }
     
     // Detect browser

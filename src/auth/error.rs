@@ -37,4 +37,10 @@ pub enum AuthError {
     
     #[error("Not authenticated")]
     NotAuthenticated,
+
+    /// The saved access token was stale and renewing it failed. Carries why,
+    /// because "expired" alone cannot tell a dead session from a request
+    /// the edge dropped as a bot.
+    #[error("session refresh failed: {0}")]
+    RefreshFailed(String),
 }

@@ -52,12 +52,16 @@ pub fn generate_p256_keypair_from_password(
         };
         
         let mut derived_key = [0u8; 32];
+        // The only error this can return is an invalid output length, and the
+        // output is a fixed 32-byte array — but this is key derivation, so say
+        // so loudly rather than discarding the Result.
         pbkdf2::<Hmac<Sha256>>(
             password.as_bytes(),
             &salt_bytes,
             PBKDF2_ITERATIONS,
             &mut derived_key
-        );
+        )
+        .expect("pbkdf2 into a fixed 32-byte array cannot fail on output length");
         
         let key_bigint = num_bigint::BigUint::from_bytes_be(&derived_key);
         if key_bigint < curve_order && !key_bigint.is_zero() {

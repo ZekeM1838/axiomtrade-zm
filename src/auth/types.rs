@@ -191,7 +191,11 @@ impl AuthTokens {
     pub fn is_expired(&self) -> bool {
         match self.expires_at {
             Some(expires_at) => {
-                let buffer = chrono::Duration::minutes(5);
+                // 60 s, not 5 min: Axiom's access token lives 15 min, so a
+                // 5-minute buffer threw away a third of it and asked for a
+                // refresh while the token was plainly still good — and Axiom
+                // may refuse a refresh that early.
+                let buffer = chrono::Duration::seconds(60);
                 chrono::Utc::now() >= (expires_at - buffer)
             }
             None => false,

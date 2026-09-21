@@ -136,9 +136,28 @@ impl TokenManager {
         Ok(())
     }
     
-    /// Save tokens to file
+    /// Save tokens to file, readable by the owner only.
+    ///
+    /// The file holds a live refresh token: a bearer credential for the
+    /// account. It gets the same 0600 treatment as `.env`. Permissions are
+    /// set on every write, not just at creation, so a file left 0644 by an
+    /// older build is tightened the next time it is saved.
     fn save_to_file(&self, path: &PathBuf, tokens: &AuthTokens) -> Result<(), AuthError> {
         let json = serde_json::to_string_pretty(tokens)?;
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(path)?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+            f.write_all(json.as_bytes())?;
+        }
+        #[cfg(not(unix))]
         fs::write(path, json)?;
         Ok(())
     }
@@ -171,5 +190,33 @@ impl TokenManager {
             }
             _ => Ok(None),
         }
+    }
+}
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn tokens() -> AuthTokens {
+        AuthTokens { access_token: "a".into(), refresh_token: "r".into(), expires_at: None }
+    }
+
+    #[tokio::test]
+    async fn token_file_is_owner_only_even_if_it_was_world_readable() {
+        let dir = std::env::temp_dir().join(format!("tok-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".axiom_tokens.json");
+
+        // A file an older build left world-readable.
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let tm = TokenManager::new(Some(path.clone()));
+        tm.set_tokens(tokens()).await.unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "refresh token must not be group/world readable");
+        let back = TokenManager::new(Some(path)).get_tokens().await.unwrap();
+        assert_eq!(back.refresh_token, "r");
     }
 }

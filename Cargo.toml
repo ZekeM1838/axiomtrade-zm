@@ -135,9 +135,21 @@ path = "examples/setup/setup_env.rs"
 name = "test_auto_otp"
 path = "examples/setup/test_auto_otp.rs"
 
+[[bin]]
+name = "trader"
+path = "src/bin/trader.rs"
+
+# Read-only tape recorder. Links no executor and can only send subscription
+# frames — see src/tape/mod.rs.
+[[bin]]
+name = "recorder"
+path = "src/bin/recorder.rs"
+
 [dependencies]
 async-trait = "0.1"
 base64 = "0.22"
+rusqlite = { version = "0.32", features = ["bundled"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 dotenvy = "0.15"
 fastrand = "2.0"
@@ -150,6 +162,7 @@ http-body-util = "0.1"
 hyper = { version = "1.5", features = ["client", "http1"] }
 imap = "2.4"
 native-tls = "0.2"
+tokio-native-tls = "0.3"
 num-bigint = "0.4"
 num-traits = "0.2"
 p256 = { version = "0.13", features = ["ecdsa"], default-features = false }

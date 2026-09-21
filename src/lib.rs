@@ -1,5 +1,12 @@
 pub mod auth;
+pub mod browser;
+pub mod cost;
 pub mod email;
+pub mod journal;
+pub mod learn;
+pub mod risk;
+pub mod strategy;
+pub mod tape;
 pub mod utils;
 pub mod api;
 pub mod models;
