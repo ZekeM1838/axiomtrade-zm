@@ -56,6 +56,11 @@ pub struct PairTape {
     /// (`price:<pair>` frames), ascending. Empty on tape recorded before the
     /// recorder polled for them. See [`crate::tape::price`].
     pub confirmations: Vec<(i64, f64)>,
+    /// The prints folded into fixed buckets, built once by
+    /// [`build_pair_tapes`]. A tape assembled by hand has an empty book until
+    /// [`PairTape::rebuild_flow`] is called, and every query on an empty book
+    /// answers `None` rather than a zero that would read as a measurement.
+    pub flow: super::flow::FlowBook,
 }
 
 impl PairTape {
@@ -108,6 +113,12 @@ impl PairTape {
             .iter()
             .find(|(_, e)| e.kind == PoolEventKind::LiquidityRemoved)
             .map(|(recv, _)| *recv)
+    }
+
+    /// Fold this tape's prints into [`FlowBook`](super::flow::FlowBook)
+    /// buckets. Call after the trades are in place and sorted.
+    pub fn rebuild_flow(&mut self) {
+        self.flow = super::flow::FlowBook::build(&self.trades, super::flow::BUCKET_MS);
     }
 
     pub fn first_recv_ms(&self) -> Option<i64> {
@@ -169,6 +180,7 @@ pub fn build_pair_tapes(frames: &[StoredFrame]) -> BTreeMap<String, PairTape> {
         tape.trades.sort_by_key(|(recv, _)| *recv);
         tape.pool_events.sort_by_key(|(recv, _)| *recv);
         tape.confirmations.sort_by_key(|(recv, _)| *recv);
+        tape.rebuild_flow();
     }
     out
 }

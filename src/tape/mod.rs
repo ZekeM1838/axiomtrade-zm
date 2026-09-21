@@ -28,6 +28,7 @@
 //! hour not recording is an hour the sweep will never see.
 
 pub mod decode;
+pub mod flow;
 pub mod holders;
 pub mod price;
 pub mod replay;

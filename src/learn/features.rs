@@ -16,6 +16,7 @@
 //! the token launched, and what they describe is unverified.
 
 use crate::tape::decode::Side;
+use crate::tape::flow::{FAST_HALFLIFE_MS, FLOW_WINDOW_MS, SLOW_HALFLIFE_MS, TOXICITY_BUCKET_SOL};
 use crate::tape::replay::PairTape;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -196,6 +197,12 @@ pub fn compute(tape: &PairTape, meta: Option<&PairMeta>, kol: &[KolTrade], t: i6
         ("return_5m", price.zip(price_at_or_before(5 * MIN_MS)).and_then(|(p, q)| ratio(p, q)).map(|r| r - 1.0)),
         ("from_high", price.and_then(|p| ratio(p, running_high)).map(|r| r - 1.0)),
         ("realized_vol_5m", rv5),
+        // Flow, from the pair's bucketed book (`crate::tape::flow`). The three
+        // sorting axes: is buying building, is the flow one-sided, and do the
+        // prints explain the pool's reserve.
+        ("buy_accel", tape.flow.buy_flow_acceleration(t, FLOW_WINDOW_MS, FAST_HALFLIFE_MS, SLOW_HALFLIFE_MS)),
+        ("toxicity_vclock", tape.flow.volume_clock_toxicity(t, FLOW_WINDOW_MS, TOXICITY_BUCKET_SOL)),
+        ("reserve_flow_gap", tape.flow.reserve_flow_gap(t, FLOW_WINDOW_MS)),
         // Who is holding, from the tape's own prints (`crate::tape::holders`).
         // A lower bound: only supply that traded while the bot was watching.
         ("top_holder_dump", Some(holders.top_holder_dump)),
