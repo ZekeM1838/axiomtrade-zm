@@ -235,6 +235,39 @@ Another candidate seen in the app's traffic, not yet read: `POST /wo/pool-state`
 
 ---
 
+## 9b. KOL / smart money is a filter, never a trigger
+
+**DECIDED 2026-09-21 (operator), on 1,924 KOL buys across 327 pairs.** Copy-trading a
+smart-money buy is not an entry trigger and is not to be built as one. `trader kol` times
+entries from the KOL's own print, and every timing loses out of sample: front-run bound
+-16.0%, same block -16.3%, at the signal -18.0%, +2 s -24.6%, +4 s -27.2%, decaying
+monotonically with delay.
+
+**Why no execution work fixes it:** the information itself is worth about +2% gross. The
+impossible front-run reaches +2.2% before costs and the same-block fill +1.6%, against 8.4%
+fees and ~15% total friction. At the signal, gross is already negative (-0.2%). There is no
+latency to win back either — the `smart_money` frame lands within ~20 ms of the KOL's print,
+and the price runs a mean +4.1% in the 2 s before a follower can fill.
+
+Forward price from a follower fill is flat in training (-0.8% at 10 s to +1.7% at 300 s) and
+-3.5% to **-20.8%** held out (median -45.1%, 74% down): the sign flip got worse with more data.
+
+**What is still allowed:** KOL presence as a baseline filter — a marker that a pool is alive —
+since `kol_buy_sol` / `kol_net_sol` keep consistent positive spreads in the 60 s-grid study.
+The least-bad cell is the FIRST KOL buy on a pair, same block: -8.7%, 37% win, n=281. Still
+negative. Filter, not trigger.
+
+## 9c. Volume-clock toxicity: the thesis inverted
+
+**MEASURED 2026-09-21.** Heavily buy-skewed flow is the WORST cell, not the best: above +0.42
+one-sidedness, -25.0% training and -33.5% held out, against -14.6% / -15.4% for sell-skewed
+flow. Consistent in both periods (-10.3 then -18.2 points of spread). Buying into one-sided
+buying is being the last buyer while informed flow exits; `trades_1m` agrees (-17.5 then
+-32.3). Any future "momentum" or "FOMO" entry design starts from this result.
+
+`buy_accel` and `reserve_flow_gap` both flip sign out of sample and are not entry signals.
+Keep `reserve_flow_gap` as the data-integrity check it was built to be.
+
 ## 10. The execution relay's browser: the bot's own Chrome window
 
 **What:** The design's order path (Phase 1 step 8) drives a logged-in Chrome over CDP
