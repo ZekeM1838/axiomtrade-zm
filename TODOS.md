@@ -349,34 +349,64 @@ until then.
 
 ## Pre-existing repo defects not on the v1 path
 
-Recorded so they are not rediscovered. None is fixed by this plan because v1 does not call
-these paths.
+Recorded so they are not rediscovered. None was on the v1 path because v1 does not call
+these paths. Fixed on branch `fix/preexisting-defects` (worktree `../axiomtrade-defects`,
+employee trading-37, reviewed and merged by the manager); commit hashes below are on that
+branch, rebased onto `phase0-strategy-layer`.
 
-- `get_market_stats` (`src/api/market_data.rs:435-442`) sets `active_traders_24h`,
-  `total_transactions_24h` and `new_tokens_24h` all to `array.len()`. Fabricated.
-- `get_trading_limits` (`src/api/trading.rs:333`) is `async`, returns `Result`, makes no
-  network call, returns five hardcoded constants.
-- `get_token_info` and `get_token_analysis` parse the **same** endpoint into two
-  structurally incompatible types. At most one is correct.
-- `get_trending_tokens` (`:107`) casts `top10Holders`, a concentration percentage, into a
-  holder count; `price_change_24h` (`:103`) is actually `marketCapPercentChange`; USD and
-  SOL units are mixed in one struct with no unit in any field name.
-- `get_portfolio_summary` sends hardcoded `totalSolBalance: 0` and an empty
-  `tokenAddressToAmountMap` (`src/api/portfolio.rs:159-166`, with the author's own TODO).
-- `validate_token_mint` is duplicated byte-for-byte in `trading.rs:402` and
-  `market_data.rs:569`.
-- **`cargo test` is RED out of the box.** `utils::user_agents::tests::test_mobile_detection`
-  fails on the pristine upstream tree (commit `a01e543`): `parse_browser_info` returns
-  `"macOS"` for an iPhone user-agent because the iPhone UA string contains `"Mac OS X"` and
-  the parser matches that substring before `"iPhone"`. Real ordering bug. Not on the v1
-  path — `user_agents` only spoofs a request header — but it means the suite cannot be used
-  as a green baseline until fixed. Effort: ~10 min.
-- **Ignored `Result` in key derivation.** `utils/p256_crypto.rs:55` calls
-  `pbkdf2::<Hmac<Sha256>>(...)` and discards its `Result`. In practice it only errors on an
-  invalid output length, which cannot happen for a fixed-size array, so this is benign
-  today — but it is key-derivation code and an ignored error there should be explicit
-  rather than implicit. Fix: `expect()` with a message naming why it cannot fail, or
-  propagate. Effort: ~5 min.
-- `examples/advanced/automated_trading_bot.rs:556` returns a hardcoded
-  `total_pnl: 25.50, win_rate: 0.65`; `high_frequency_trading.rs:608` returns
-  `executed: true` while ignoring its client argument.
+- **FIXED, already on this branch before the cleanup pass (verified, not re-fixed).**
+  `cargo test` was RED out of the box: `utils::user_agents::tests::test_mobile_detection`
+  failed on the pristine upstream tree (commit `a01e543`) because `parse_browser_info`
+  matched `"Mac OS X"` before `"iPhone"`/`"iPad"`/`"iPod"`. Already fixed by the time this
+  branch was cut (`utils/user_agents.rs:156`, ordering corrected with a comment). Recorded
+  as the test-count baseline: 344 passing before this cleanup's own additions.
+- **FIXED, already on this branch before the cleanup pass (verified, not re-fixed).**
+  Ignored `Result` in key derivation, `utils/p256_crypto.rs:55`. Already carries
+  `.expect("pbkdf2 into a fixed 32-byte array cannot fail on output length")`.
+- **FIXED (cd34fc9).** `validate_token_mint` was duplicated byte-for-byte in
+  `trading.rs:402` and `market_data.rs:569`. Extracted to
+  `utils::validation::validate_token_mint(&str) -> Result<(), String>`; both clients map the
+  string into their own error type. 5 new unit tests.
+- **FIXED (535d45e).** `examples/advanced/automated_trading_bot.rs:556` returned a
+  hardcoded `total_pnl: 25.50, win_rate: 0.65`; `high_frequency_trading.rs:608` returned
+  `executed: true, fill_quantity: 50.0, realized_pnl: 0.25` unconditionally. Both now derive
+  from data the run actually produced (accumulated trade count/P&L, the signal's own
+  requested size) instead of inventing numbers; metrics with no real basis became
+  `Option<f64>`, printing "not tracked in this example" instead of a figure.
+- **FIXED (9be11ea).** `get_token_info` and `get_token_analysis` parsed the same
+  `/token-analysis?tokenTicker=` endpoint into two structurally incompatible types.
+  Evidence (no live calls): `TokenInfo`'s shape matches `/clipboard-pair-info` (which
+  `get_token_info_by_address` already calls correctly with that type); `TokenAnalysis`'s
+  shape matches `strategy/gate.rs`'s measured `/token-analysis-v2` creator-analysis fields.
+  `get_token_info` was therefore the wrong parse. It is now `#[deprecated]` and returns an
+  explicit error naming `get_token_info_by_address`/`get_token_analysis` instead; it had no
+  callers to update. `get_token_analysis` gained a doc note that the ticker-driven endpoint
+  was separately measured as unreliable (a wrong ticker changed the response by one byte) —
+  prefer pairAddress-driven `/token-analysis-v2` where the pair address is already known.
+- **FIXED (9be11ea).** `get_trending_tokens`/`TrendingToken`: `price_change_24h` actually
+  read `marketCapPercentChange` (renamed `market_cap_change_24h_pct`); `price_change_7d`
+  was hardcoded `0.0` with no backing field (removed); `volume_24h`/`market_cap` read
+  SOL-denominated fields with no unit in the name (renamed `volume_24h_sol`/
+  `market_cap_sol`); `holders` cast `top10Holders`, a 0-100 concentration percentage, to
+  `u64` (renamed `top10_holder_pct: f64`, no cast). `examples/market_data/trending_tokens.rs`
+  updated to match; holder-count thresholds became concentration thresholds with the
+  polarity flipped (high concentration is the risk, not low).
+- **FIXED (9be11ea).** `get_market_stats`/`MarketStats`: `active_traders_24h`,
+  `total_transactions_24h` and `new_tokens_24h` were all `array.len()` of the trending page.
+  Removed — no field in `/meme-trending` backs any of them. The two real sums are kept,
+  renamed `trending_volume_24h_sol`/`trending_market_cap_sol` with a doc comment stating
+  they cover the trending page only, not the whole market (no whole-market endpoint exists).
+- **FIXED (77b1e12).** `get_trading_limits` made no network call and returned five
+  hardcoded constants as if they were live limits. No endpoint for this is documented or
+  referenced anywhere in the repo. Now returns an explicit error instead of a guess;
+  `examples/trading/simple_trade.rs` (its only caller) already handled the `Err` path and
+  now says limits are unknown rather than implying a transient failure.
+- **STILL OPEN (901f682 documents it; behavior unchanged).** `get_portfolio_summary` sends
+  hardcoded `totalSolBalance: 0` and an empty `tokenAddressToAmountMap`
+  (`src/api/portfolio.rs`, with the author's own TODO) regardless of the wallets' actual
+  holdings. Unknown whether `/portfolio-v5` trusts these client-supplied numbers or derives
+  them server-side — not checked against the live endpoint. Fixing it for real needs two
+  more endpoint integrations (`/batched-sol-balance`, `/batched-wallet-token-accounts`),
+  out of scope for this cleanup. A prominent doc comment now names the hazard on the
+  function itself. **Trigger:** before any code path uses portfolio numbers for sizing or
+  risk. Owner: manager (trading-63 at time of writing).
