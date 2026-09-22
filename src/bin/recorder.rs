@@ -11,6 +11,11 @@
 //! ```text
 //!   recorder --minutes 30        record for 30 minutes, then flush and exit
 //!   recorder                     record until Ctrl-C
+//!   recorder --signal-mode       also print a terminal alert on a pair that
+//!                                clears the sandbox boundaries in
+//!                                `tape::signal_mode` (print-only, isolated
+//!                                from the tape and the gate — see that
+//!                                module for what it checks and why)
 //! ```
 //!
 //! Ctrl-C flushes the buffer before exiting, so a run is never lost. A
@@ -346,20 +351,30 @@ async fn main() {
             std::process::exit(2);
         }
     }
+    let signal_mode = args.iter().any(|a| a == "--signal-mode");
 
-    if let Err(e) = run(minutes).await {
+    if let Err(e) = run(minutes, signal_mode).await {
         eprintln!("\nrecorder failed: {e}");
         std::process::exit(1);
     }
 }
 
-async fn run(minutes: Option<u64>) -> Result<(), Box<dyn std::error::Error>> {
+async fn run(minutes: Option<u64>, signal_mode: bool) -> Result<(), Box<dyn std::error::Error>> {
     let journal_path =
         std::env::var("JOURNAL_PATH").unwrap_or_else(|_| "./data/journal.sqlite".into());
     let journal = Journal::open(&journal_path)?;
     let start_count = journal.tape_frame_count()?;
     println!("tape recorder — READ ONLY, places no orders");
     println!("  journal   {journal_path} ({start_count} frames already recorded)");
+    if signal_mode {
+        println!(
+            "  signal    ON — print-only sandbox scan (pool_sol > {:.0}, flow_skew <= {:.0}, top_holder_dump < {:.0}%). No orders, no extra journal writes.",
+            axiomtrade_rs::tape::signal_mode::MIN_POOL_SOL,
+            axiomtrade_rs::tape::signal_mode::MAX_FLOW_SKEW_SOL,
+            axiomtrade_rs::tape::signal_mode::MAX_TOP_HOLDER_DUMP * 100.0
+        );
+    }
+    let mut scanner = signal_mode.then(axiomtrade_rs::tape::signal_mode::SignalScanner::new);
 
     let method = std::env::var("AXIOM_LOGIN").unwrap_or_default();
     let stop = Arc::new(AtomicBool::new(false));
@@ -525,6 +540,11 @@ async fn run(minutes: Option<u64>) -> Result<(), Box<dyn std::error::Error>> {
                                     let (kind, pair) = classify(room);
                                     if let Some(pair) = &pair {
                                         subs.touch(pair, recv);
+                                        if let Some(scanner) = scanner.as_mut() {
+                                            if let Some(sig) = scanner.on_frame(&kind, pair, content, recv) {
+                                                axiomtrade_rs::tape::signal_mode::print_alert(&sig);
+                                            }
+                                        }
                                     }
                                     // Discover pairs and widen the tape.
                                     if kind == RoomKind::NewPairs {

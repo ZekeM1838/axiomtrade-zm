@@ -32,6 +32,7 @@ pub mod flow;
 pub mod holders;
 pub mod price;
 pub mod replay;
+pub mod signal_mode;
 pub mod sim;
 pub mod socket;
 pub mod sweep;
