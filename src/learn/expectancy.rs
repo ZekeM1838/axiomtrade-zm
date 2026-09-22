@@ -264,6 +264,7 @@ mod tests {
             features: Features { numeric: vec![("x", Some(x)), ("y", Some(y))], categorical: vec![] },
             net_pct: gross - 0.15,
             gross_pct: gross,
+            forward: vec![],
             exit_reason: "hard_stop",
         }
     }
