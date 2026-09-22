@@ -325,19 +325,21 @@ impl TradingClient {
     }
 
     ///
-    /// Gets trading limits for the current user.
+    /// No known Axiom endpoint backs this. It previously returned five
+    /// hardcoded constants presented as live limits; it now refuses instead,
+    /// since a wrong guess here (e.g. `max_sol_amount`) could pass a trade
+    /// the real platform would reject, or block one it would accept.
     ///
     /// # Returns
-    /// * Result<TradingLimits, TradingError> - The trading limits.
+    /// * `Err(TradingError::ApiError(_))`, always.
     ///
     pub async fn get_trading_limits(&mut self) -> Result<TradingLimits, TradingError> {
-        Ok(TradingLimits {
-            min_sol_amount: 0.01,
-            max_sol_amount: 100.0,
-            max_slippage_percent: 50.0,
-            default_slippage_percent: 5.0,
-            priority_fee_lamports: 5000,
-        })
+        Err(TradingError::ApiError(
+            "get_trading_limits is not implemented: no Axiom endpoint for trading limits has \
+             been identified. The values this used to return (min/max SOL amount, slippage, \
+             priority fee) were hardcoded guesses, not live data."
+                .to_string(),
+        ))
     }
 
     ///

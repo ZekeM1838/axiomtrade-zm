@@ -126,7 +126,7 @@ async fn simulate_buy_trade(
                 });
             }
         }
-        Err(_) => println!("  ! Could not verify trading limits"),
+        Err(_) => println!("  ! Trading limits are unknown (no Axiom endpoint for this is implemented); skipping the check"),
     }
     
     // Step 3: Get price quote
