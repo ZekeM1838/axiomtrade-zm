@@ -265,6 +265,45 @@ below need forward windows that survive to their horizon.
 **Success:** 72 hours of continuous recording at >=95% uptime with no session under
 60 minutes.
 
+### RESULT — W3.0 DIAGNOSED, 2026-09-22. The machine was asleep. There is no bug.
+
+The recorder logs its own lifecycle into the journal as room `__recorder`, which settles
+this from evidence rather than inference:
+
+- **22 `connected` events = 22 separate process starts.** Fifteen cluster between 23:27
+  and 01:56 UTC, matching the `--signal-mode` dev loop committed at 00:06 UTC.
+- **12 `connection_lost` to `reconnected`, every one recovering in 2-3 seconds.**
+  In-process socket recovery is working 12 for 12 and needs nothing.
+
+The remaining multi-minute gaps were suspected to be an async block or thread contention
+stalling the tick manager. **They were not.** macOS `pmset -g log` matches every one:
+
+| tape gap (UTC) | local | power event |
+|---|---|---|
+| 07:17 - 16:01 (8h44m) | 00:17 - 09:01 | `00:20:02 Sleep — 'Clamshell Sleep'`; lid closed overnight |
+| 06:15 - 06:33 (18m) | 23:15 - 23:33 | `23:15:48 Sleep`, `23:33:19 DarkWake` |
+| 18:46 - 19:02 (16m) | 11:46 - 12:02 | `11:45:49 Sleep — 'Idle Sleep'`, `12:02:15 Wake — HID Activity` |
+
+The recorder logged `connection_lost` at 23:33:19 local, **the same second as the
+DarkWake**, and at 12:02:41 local, 26 seconds after the operator woke the machine.
+
+**`STALE_AFTER` did not fail. `Instant` is monotonic and does not advance across system
+sleep on macOS,** so `last_frame.elapsed()` correctly excludes slept time; on wake the
+check has nothing to fire on, and the dead socket surfaces within ~30 s anyway. The code
+at [recorder.rs:642](../../src/bin/recorder.rs#L642) is right. There is nothing to kill.
+
+**Revised W3.0, almost entirely operational:**
+
+| # | Task | Owner | Effort |
+|---|---|---|---|
+| W3.0a | Run the recorder under `caffeinate -is` (or `-d` with the lid open). This is the fix: it addresses every gap in the table above. | Operator | ~5 min |
+| W3.0b | Run detached from the dev loop (tmux or launchd), no `--minutes`, so rebuilding the binary does not stop the tape. | Operator | ~20 min |
+| W3.0c | Log a `slept` event when wall-clock (`SystemTime`) advances materially more than monotonic (`Instant`) across a tick, so future coverage analysis distinguishes "machine slept" from "recorder died" without needing `pmset`. | CC | ~30 min |
+
+**Cancelled:** the external process watcher and crash-logging architecture. The recorder
+does not crash, and building a supervisor for a laptop that was asleep would have been
+pure overhead. W3.0c is the only code worth writing, and it is a diagnostic, not a fix.
+
 ### Hypothesis A: Migrated-token swing, sized up
 
 **Thesis.** Friction is fixed-cost dominated, so amortize it over a bigger move on a

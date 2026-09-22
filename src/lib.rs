@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod browser;
+pub mod chain;
 pub mod cost;
 pub mod email;
 pub mod journal;
