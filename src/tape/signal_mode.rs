@@ -48,6 +48,15 @@ pub const MAX_TOP_HOLDER_DUMP: f64 = 0.05;
 /// keep clean).
 const FLOW_WINDOW_MS: i64 = 5 * 60_000;
 
+/// Minimum gap between two fires on the SAME pair. Without this, a metric
+/// sitting right at its boundary (e.g. `top_holder_dump` ticking 4.99% /
+/// 5.01% as new trades land) re-arms and re-fires within seconds — observed
+/// live on 2026-09-21, two fires on one pair 15 seconds apart. The edge
+/// trigger alone only guards against firing on every trade while comfortably
+/// inside the boundaries; it does nothing for a value oscillating across the
+/// line itself.
+const FIRE_COOLDOWN_MS: i64 = 60_000;
+
 /// A pair is dropped from history after this many minutes without a print —
 /// matches the recorder's own `PAIR_IDLE`, so this map never outgrows what
 /// the recorder itself is still tracking.
@@ -57,14 +66,32 @@ const PAIR_IDLE_MS: i64 = 180_000;
 /// only ever bounds memory, never the window the checks look at.
 const MAX_KEPT_TRADES: usize = 4_000;
 
+/// The last computed reading for a pair, cached so a TUI redraw (many times a
+/// second) never has to re-run `holders::profile` itself — `on_frame` already
+/// computed it for the fire decision.
+#[derive(Debug, Clone, Copy)]
+struct Metrics {
+    pool_sol: f64,
+    flow_skew_sol: f64,
+    top_holder_dump_pct: f64,
+    pool_pass: bool,
+    flow_pass: bool,
+    dump_pass: bool,
+}
+
 #[derive(Default)]
 struct PairWindow {
     trades: Vec<(i64, Trade)>,
     last_seen_ms: i64,
     /// Edge-triggered: fires again only after the pair stops qualifying and
     /// then re-qualifies, so a pair sitting inside the boundaries does not
-    /// re-print on every following trade.
+    /// re-print on every following trade. Starts `true`: a pair whose very
+    /// first recorded trade already qualifies must be able to fire, not be
+    /// treated as though it had already fired.
     armed: bool,
+    /// When this pair last fired, for [`FIRE_COOLDOWN_MS`].
+    last_fired_ms: Option<i64>,
+    last_metrics: Option<Metrics>,
 }
 
 #[derive(Default)]
@@ -79,13 +106,27 @@ pub struct SandboxSignal {
     pub top_holder_dump_pct: f64,
 }
 
+/// A tracked pair's latest reading, for a display layer (e.g. the TUI) to
+/// render without touching `tape::decode` or `tape::holders` itself.
+pub struct PairSnapshot {
+    pub pair: String,
+    pub pool_sol: f64,
+    pub flow_skew_sol: f64,
+    pub top_holder_dump_pct: f64,
+    pub pool_pass: bool,
+    pub flow_pass: bool,
+    pub dump_pass: bool,
+    pub last_seen_ms: i64,
+}
+
 impl SignalScanner {
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Feed one already-classified frame. `None` unless `pair` just crossed
-    /// into passing every boundary this instant.
+    /// into passing every boundary this instant, and has not fired within
+    /// the last [`FIRE_COOLDOWN_MS`].
     pub fn on_frame(&mut self, kind: &RoomKind, pair: &str, content: &Value, recv_ms: i64) -> Option<SandboxSignal> {
         if *kind != RoomKind::Trade {
             return None;
@@ -97,7 +138,7 @@ impl SignalScanner {
 
         self.evict_idle(recv_ms);
 
-        let win = self.pairs.entry(pair.to_string()).or_default();
+        let win = self.pairs.entry(pair.to_string()).or_insert_with(|| PairWindow { armed: true, ..Default::default() });
         win.last_seen_ms = recv_ms;
         for t in decoded.trades {
             win.trades.push((recv_ms, t));
@@ -115,33 +156,63 @@ impl SignalScanner {
         let flow_skew_sol = 2.0 * buy_vol - vol; // buy SOL minus sell SOL, net_flow_5m_sol
 
         let holder = holders::profile(&win.trades, recv_ms, BUNDLE_WINDOW_MS);
+        let top_holder_dump_pct = holder.top_holder_dump * 100.0;
 
-        let passes = pool_sol > MIN_POOL_SOL
-            && flow_skew_sol <= MAX_FLOW_SKEW_SOL
-            && holder.top_holder_dump < MAX_TOP_HOLDER_DUMP;
+        let pool_pass = pool_sol > MIN_POOL_SOL;
+        let flow_pass = flow_skew_sol <= MAX_FLOW_SKEW_SOL;
+        let dump_pass = holder.top_holder_dump < MAX_TOP_HOLDER_DUMP;
+        let passes = pool_pass && flow_pass && dump_pass;
+
+        win.last_metrics = Some(Metrics { pool_sol, flow_skew_sol, top_holder_dump_pct, pool_pass, flow_pass, dump_pass });
 
         if !passes {
             win.armed = true; // clear of the boundaries now; next pass can fire
             return None;
         }
-        if !win.armed {
-            return None; // already fired for this qualifying run
+        let cooled_down = win.last_fired_ms.is_none_or(|last| recv_ms - last >= FIRE_COOLDOWN_MS);
+        if !win.armed || !cooled_down {
+            return None; // already fired for this run, or too soon since the last one
         }
         win.armed = false;
-        Some(SandboxSignal {
-            pair: pair.to_string(),
-            pool_sol,
-            flow_skew_sol,
-            top_holder_dump_pct: holder.top_holder_dump * 100.0,
-        })
+        win.last_fired_ms = Some(recv_ms);
+        Some(SandboxSignal { pair: pair.to_string(), pool_sol, flow_skew_sol, top_holder_dump_pct })
+    }
+
+    /// Every tracked pair's latest reading, for a display layer to render.
+    /// Cheap: reads the cache `on_frame` already filled, computes nothing.
+    pub fn snapshot(&self) -> Vec<PairSnapshot> {
+        self.pairs
+            .iter()
+            .filter_map(|(pair, w)| {
+                let m = w.last_metrics?;
+                Some(PairSnapshot {
+                    pair: pair.clone(),
+                    pool_sol: m.pool_sol,
+                    flow_skew_sol: m.flow_skew_sol,
+                    top_holder_dump_pct: m.top_holder_dump_pct,
+                    pool_pass: m.pool_pass,
+                    flow_pass: m.flow_pass,
+                    dump_pass: m.dump_pass,
+                    last_seen_ms: w.last_seen_ms,
+                })
+            })
+            .collect()
     }
 
     fn evict_idle(&mut self, now_ms: i64) {
         self.pairs.retain(|_, w| now_ms - w.last_seen_ms < PAIR_IDLE_MS);
     }
+
+    /// Last known price for a tracked pair, from the tape itself — not a
+    /// browser read. `None` if the pair isn't tracked or has no trades.
+    pub fn current_price(&self, pair: &str) -> Option<f64> {
+        self.pairs.get(pair)?.trades.last().map(|(_, t)| t.price_sol)
+    }
 }
 
-/// Terminal alert. Loud and single-purpose: the pair address is the first
+/// Plain-terminal alert: the fallback when [`super::signal_tui`] cannot take
+/// the screen (stdout is not a TTY — piped to a file, a non-interactive CI
+/// shell, etc.). Loud and single-purpose: the pair address is the first
 /// thing printed, alone on its own line, so it is the easiest thing on the
 /// screen to select and paste into Axiom's search — this is a manual-entry
 /// aid, not a display of everything the pair is doing.
@@ -222,5 +293,46 @@ mod tests {
         assert!(s.pairs.contains_key("P"));
         s.evict_idle(T0 + PAIR_IDLE_MS + 1);
         assert!(!s.pairs.contains_key("P"), "an idle pair must not linger forever");
+    }
+
+    /// A pair's very FIRST recorded trade already clears every boundary: it
+    /// must still fire. `armed` defaulting to `false` made this silently
+    /// swallow the first qualifying instant, reading "already fired" for a
+    /// pair that had never fired at all.
+    #[test]
+    fn a_pair_that_qualifies_on_its_first_ever_trade_still_fires() {
+        let mut s = SignalScanner::new();
+        let hit = trade_row(T0, 1, 5.0, 60.0);
+        assert!(s.on_frame(&RoomKind::Trade, "P", &hit, T0).is_some());
+    }
+
+    /// Observed live 2026-09-21: `top_holder_dump` ticked 4.60% / 4.67%
+    /// (both under the 5% wall) and fired twice 15 seconds apart. A value
+    /// bouncing across a boundary must not re-fire inside the cooldown, but
+    /// a later, genuine re-qualification still must.
+    #[test]
+    fn a_boundary_flicker_within_the_cooldown_does_not_refire_but_a_later_one_does() {
+        let mut s = SignalScanner::new();
+        let miss = trade_row(T0, 0, 1.0, 10.0);
+        assert!(s.on_frame(&RoomKind::Trade, "P", &miss, T0).is_none());
+        let hit = trade_row(T0 + 1_000, 1, 5.0, 60.0);
+        assert!(s.on_frame(&RoomKind::Trade, "P", &hit, T0 + 1_000).is_some());
+
+        // Flicks out (buy-skewed again)...
+        let flick_out = trade_row(T0 + 1_500, 0, 5.0, 65.0);
+        assert!(s.on_frame(&RoomKind::Trade, "P", &flick_out, T0 + 1_500).is_none());
+        // ...and back in, 1 s after the first fire: still inside the cooldown.
+        let flick_in = trade_row(T0 + 2_000, 1, 10.0, 70.0);
+        assert!(
+            s.on_frame(&RoomKind::Trade, "P", &flick_in, T0 + 2_000).is_none(),
+            "a re-qualification inside the cooldown must not re-fire"
+        );
+
+        // Well past the cooldown, still qualifying: this one must fire.
+        let later = trade_row(T0 + FIRE_COOLDOWN_MS + 5_000, 1, 1.0, 71.0);
+        assert!(
+            s.on_frame(&RoomKind::Trade, "P", &later, T0 + FIRE_COOLDOWN_MS + 5_000).is_some(),
+            "a genuine re-qualification after the cooldown must fire"
+        );
     }
 }

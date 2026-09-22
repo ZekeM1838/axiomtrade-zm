@@ -33,6 +33,7 @@ pub mod holders;
 pub mod price;
 pub mod replay;
 pub mod signal_mode;
+pub mod signal_tui;
 pub mod sim;
 pub mod socket;
 pub mod sweep;
@@ -281,46 +282,154 @@ impl TapeWriter {
 /// frame, and [`OutboundFrame`] can only join). A dead pair sends nothing, so
 /// this costs nothing, and if it revives its frames are still recorded. It is
 /// never re-joined.
+/// Which population a slot belongs to.
+///
+/// The 2026-09-21 tape recorded 3,395 migrations and captured trade prints for
+/// only 511 of them (15%). Migrated pairs enter the queue on equal terms with
+/// ~45 newborn launches a minute and lose their slots inside `idle_ms`, long
+/// before a 15 or 30 minute swing horizon can be observed. The tiers exist to
+/// stop that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tier {
+    /// A fresh launch off `new_pairs`.
+    Normal,
+    /// A migration destination that completed onto a venue we can price.
+    Migrated,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Slot {
+    last: i64,
+    tier: Tier,
+}
+
 pub struct PairSubscriptions {
-    /// pair -> last activity (local ms).
-    active: HashMap<String, i64>,
+    active: HashMap<String, Slot>,
     /// Every pair ever joined, so none is joined twice.
     joined: HashSet<String>,
     cap: usize,
+    /// Slots only [`Tier::Migrated`] may occupy. Newborns can never take these,
+    /// which is the whole point: without a floor, the firehose wins every time.
+    reserved: usize,
     idle_ms: i64,
+    migrated_idle_ms: i64,
     evicted: u64,
 }
 
 impl PairSubscriptions {
     pub fn new(cap: usize, idle_ms: i64) -> Self {
-        Self { active: HashMap::new(), joined: HashSet::new(), cap, idle_ms, evicted: 0 }
+        Self {
+            active: HashMap::new(),
+            joined: HashSet::new(),
+            cap,
+            reserved: 0,
+            idle_ms,
+            migrated_idle_ms: idle_ms,
+            evicted: 0,
+        }
+    }
+
+    /// Reserve `reserved` of `cap` for migrated pairs, and give them their own
+    /// idle timeout. `reserved` is clamped to `cap`.
+    pub fn with_migrated(mut self, reserved: usize, migrated_idle_ms: i64) -> Self {
+        self.reserved = reserved.min(self.cap);
+        self.migrated_idle_ms = migrated_idle_ms;
+        self
+    }
+
+    /// Drop pairs past their tier's idle timeout.
+    fn sweep(&mut self, now_ms: i64) {
+        let (normal, migrated) = (self.idle_ms, self.migrated_idle_ms);
+        let before = self.active.len();
+        self.active.retain(|_, s| {
+            let ttl = if s.tier == Tier::Migrated { migrated } else { normal };
+            now_ms - s.last <= ttl
+        });
+        self.evicted += (before - self.active.len()) as u64;
+    }
+
+    fn count(&self, tier: Tier) -> usize {
+        self.active.values().filter(|s| s.tier == tier).count()
+    }
+
+    /// Drop the least recently active newborn, so a migration never waits.
+    /// Returns false when no newborn is holding a slot.
+    fn evict_stalest_normal(&mut self) -> bool {
+        let victim = self
+            .active
+            .iter()
+            .filter(|(_, s)| s.tier == Tier::Normal)
+            .min_by_key(|(_, s)| s.last)
+            .map(|(p, _)| p.clone());
+        match victim {
+            Some(p) => {
+                self.active.remove(&p);
+                self.evicted += 1;
+                true
+            }
+            None => false,
+        }
     }
 
     /// Rooms to join for a newly discovered pair, or empty if it was joined
-    /// before or every slot is held by a pair active within `idle_ms`.
+    /// before or no slot is available to its tier.
     pub fn admit(&mut self, pair: &str, now_ms: i64) -> Vec<String> {
+        self.admit_tier(pair, now_ms, Tier::Normal)
+    }
+
+    /// Admit a migration destination. It may use any free slot, and when the
+    /// pool is full it evicts the stalest newborn rather than being turned away.
+    pub fn admit_migrated(&mut self, pair: &str, now_ms: i64) -> Vec<String> {
+        self.admit_tier(pair, now_ms, Tier::Migrated)
+    }
+
+    pub fn admit_tier(&mut self, pair: &str, now_ms: i64, tier: Tier) -> Vec<String> {
         if self.joined.contains(pair) {
             return Vec::new();
         }
-        if self.active.len() >= self.cap {
-            let idle_ms = self.idle_ms;
-            let before = self.active.len();
-            self.active.retain(|_, last| now_ms - *last <= idle_ms);
-            self.evicted += (before - self.active.len()) as u64;
-            if self.active.len() >= self.cap {
-                return Vec::new();
-            }
+        self.sweep(now_ms);
+        let room = match tier {
+            // Newborns share only what is left over the reserve.
+            Tier::Normal => self.count(Tier::Normal) < self.cap.saturating_sub(self.reserved),
+            Tier::Migrated => self.active.len() < self.cap || self.evict_stalest_normal(),
+        };
+        if !room {
+            return Vec::new();
         }
-        self.active.insert(pair.to_string(), now_ms);
+        self.active.insert(pair.to_string(), Slot { last: now_ms, tier });
         self.joined.insert(pair.to_string());
         pair_rooms(pair)
+    }
+
+    /// Upgrade a pair to [`Tier::Migrated`], admitting it if it is not already
+    /// holding a slot.
+    ///
+    /// Needed because `new_pairs` and `migrations` announce the same pair in
+    /// the same instant (measured delta: 0.0 s) and their arrival order is not
+    /// guaranteed. Whichever lands first, the pair ends up protected.
+    pub fn promote(&mut self, pair: &str, now_ms: i64) -> Vec<String> {
+        if let Some(s) = self.active.get_mut(pair) {
+            s.tier = Tier::Migrated;
+            s.last = (s.last).max(now_ms);
+            return Vec::new();
+        }
+        if self.joined.contains(pair) {
+            // Joined earlier and since evicted. Its rooms are still live on the
+            // socket, so re-tracking costs no join frame.
+            self.sweep(now_ms);
+            if self.active.len() < self.cap || self.evict_stalest_normal() {
+                self.active.insert(pair.to_string(), Slot { last: now_ms, tier: Tier::Migrated });
+            }
+            return Vec::new();
+        }
+        self.admit_migrated(pair, now_ms)
     }
 
     /// A frame arrived for this pair. Only pairs still holding a slot are
     /// refreshed; an evicted pair does not win its slot back.
     pub fn touch(&mut self, pair: &str, now_ms: i64) {
-        if let Some(last) = self.active.get_mut(pair) {
-            *last = (*last).max(now_ms);
+        if let Some(s) = self.active.get_mut(pair) {
+            s.last = s.last.max(now_ms);
         }
     }
 
@@ -343,6 +452,10 @@ impl PairSubscriptions {
     }
     pub fn evicted_total(&self) -> u64 {
         self.evicted
+    }
+    /// Migrated pairs holding a slot, for the status line.
+    pub fn migrated_len(&self) -> usize {
+        self.count(Tier::Migrated)
     }
 }
 
@@ -513,6 +626,83 @@ mod tests {
         assert!(!subs.active_pairs().contains(&"DEAD".to_string()), "an evicted pair does not win its slot back");
         assert!(subs.admit("DEAD", 400_000).is_empty(), "never joined twice");
         assert_eq!(subs.joined_total(), 3);
+    }
+
+    const MIG_IDLE: i64 = 35 * 60_000;
+
+    /// The reserve is a floor, not a preference: the newborn firehose must be
+    /// unable to touch it however many launches arrive.
+    #[test]
+    fn newborns_cannot_take_a_reserved_slot() {
+        let mut subs = PairSubscriptions::new(4, 180_000).with_migrated(2, MIG_IDLE);
+        assert_eq!(subs.admit("N1", 0).len(), 4);
+        assert_eq!(subs.admit("N2", 0).len(), 4);
+        assert!(subs.admit("N3", 0).is_empty(), "4 slots, 2 reserved: newborns get 2");
+        assert_eq!(subs.len(), 2);
+        assert_eq!(subs.admit_migrated("M1", 0).len(), 4, "the reserve is still free");
+        assert_eq!(subs.migrated_len(), 1);
+    }
+
+    /// A migration must never be turned away by a pool full of newborns: that
+    /// is the collision that left 85% of migrations with no prints.
+    #[test]
+    fn a_migration_evicts_the_stalest_newborn_when_the_pool_is_full() {
+        let mut subs = PairSubscriptions::new(2, 180_000).with_migrated(0, MIG_IDLE);
+        subs.admit("OLD", 0);
+        subs.admit("FRESH", 0);
+        subs.touch("FRESH", 50_000);
+        assert!(subs.at_cap());
+        assert_eq!(subs.admit_migrated("MIG", 60_000).len(), 4, "a migration takes a slot anyway");
+        let mut active = subs.active_pairs();
+        active.sort();
+        assert_eq!(active, vec!["FRESH", "MIG"], "the STALEST newborn went, not the freshest");
+        assert_eq!(subs.evicted_total(), 1);
+    }
+
+    /// The whole point of the tier: outlive the 180 s newborn timeout so a 30
+    /// minute swing horizon can actually be observed.
+    #[test]
+    fn a_migrated_pair_outlives_the_newborn_timeout_but_not_its_own() {
+        let mut subs = PairSubscriptions::new(4, 180_000).with_migrated(2, MIG_IDLE);
+        subs.admit_migrated("MIG", 0);
+        subs.admit("NEW", 0);
+        // 10 minutes of silence: fatal to a newborn, nothing to a migration.
+        subs.admit("PROBE", 600_000);
+        assert!(subs.active_pairs().contains(&"MIG".to_string()), "still held at 10 min");
+        assert!(!subs.active_pairs().contains(&"NEW".to_string()), "newborn expired at 180 s");
+        // Past its own 35 minute timeout it goes like anything else.
+        subs.admit("PROBE2", 36 * 60_000);
+        assert!(!subs.active_pairs().contains(&"MIG".to_string()), "expired at its own timeout");
+    }
+
+    /// `new_pairs` and `migrations` land in the same instant in either order,
+    /// so promotion has to work on a pair already holding a newborn slot.
+    #[test]
+    fn promote_upgrades_a_pair_already_admitted_as_a_newborn() {
+        let mut subs = PairSubscriptions::new(4, 180_000).with_migrated(2, MIG_IDLE);
+        assert_eq!(subs.admit("P", 0).len(), 4, "arrived as a newborn first");
+        assert_eq!(subs.migrated_len(), 0);
+        assert!(subs.promote("P", 100).is_empty(), "already joined: no second join frame");
+        assert_eq!(subs.migrated_len(), 1);
+        subs.admit("PROBE", 600_000);
+        assert!(subs.active_pairs().contains(&"P".to_string()), "promotion granted the longer TTL");
+    }
+
+    /// The other order: the migration frame is first and the pair is unknown.
+    #[test]
+    fn promote_admits_a_pair_never_seen_before() {
+        let mut subs = PairSubscriptions::new(4, 180_000).with_migrated(2, MIG_IDLE);
+        assert_eq!(subs.promote("M", 0).len(), 4, "unknown pair is admitted, with its rooms");
+        assert_eq!(subs.migrated_len(), 1);
+    }
+
+    /// Reserving must not change behaviour when nothing is reserved.
+    #[test]
+    fn with_no_reserve_the_old_behaviour_is_unchanged() {
+        let mut subs = PairSubscriptions::new(2, 180_000).with_migrated(0, 180_000);
+        assert_eq!(subs.admit("A", 0).len(), 4);
+        assert_eq!(subs.admit("B", 0).len(), 4);
+        assert!(subs.admit("C", 1_000).is_empty());
     }
 
     #[test]

@@ -51,8 +51,36 @@ const MAX_PAIRS: usize = 60;
 /// A pair with no frames for this long gives its slot to the next launch.
 /// The first tape's pairs went quiet after ~3.5 minutes on average.
 const PAIR_IDLE: Duration = Duration::from_secs(180);
+/// Of `MAX_PAIRS`, how many are held for migration destinations.
+///
+/// Sized from the tape, not guessed. Pump AMM and Raydium CPMM migrations
+/// arrived at 952 over 858 recorded minutes, about 1.11 a minute. Held for
+/// `MIGRATED_IDLE`, steady-state occupancy is ~1.11 x 35 = 39, so 40 covers the
+/// mean with a little headroom and bursts spill into the shared pool.
+///
+/// This is a deliberate rebalance, not a tuning tweak: the newborn population
+/// existed to serve the micro-scalp hypothesis the Phase 0 gate retired, and
+/// W3A needs migrated pairs instead. Newborns keep 20 slots because a
+/// migration's own curve-phase history (where `dev_has_sold` is computed)
+/// comes from having followed the `from` pair before it graduated.
+const MIGRATED_SLOTS: usize = 40;
+/// Idle timeout for a migrated pair. Must exceed the longest horizon under
+/// test: Pump AMM migrations printed for 24.4 minutes on average and Raydium
+/// CPMM for 40.1, and a 30 minute swing needs 30 minutes of prints after entry.
+const MIGRATED_IDLE: Duration = Duration::from_secs(35 * 60);
+/// Venues a migration is worth protecting a slot for.
+///
+/// Meteora AMM V2 is 72% of migrations and is deliberately absent: its reserve
+/// path fails a `k = S*T` invariant check (27% of windows negative) and TODOS
+/// #9 measured only 21% price agreement on it, so we cannot price it. It still
+/// records opportunistically in the shared pool — excluding it at capture would
+/// be irreversible, and the distrust is an analysis problem, not a data one.
+const MIGRATED_PROTOCOLS: [&str; 3] = ["Pump AMM", "Raydium CPMM", "Raydium V4"];
 /// Consecutive failed reconnects before the recorder gives up.
 const MAX_FAILURES: u32 = 8;
+/// Wall-clock ahead of monotonic by this much in one tick means the machine was
+/// suspended. The loop ticks at 1 s, so this is well clear of scheduler jitter.
+const SLEEP_DETECT_MS: i64 = 5_000;
 /// How often the REST spot price is polled for the pairs being followed, so
 /// the sim can replay what a confirmed mark would have done (TODOS #9).
 /// `PRICE_POLL_MS=0` turns it off. Three polls fit inside the 10 s the exit
@@ -169,10 +197,17 @@ async fn chrome_session() -> Result<(AuthTokens, String), BoxError> {
 /// recorder already follows, and a failed request is skipped, not retried in
 /// a tight loop — a missing confirmation just means `StaleMark` behaves as it
 /// does today.
+/// `quiet` suppresses this task's own `println!`s: while `--signal-mode` owns
+/// the alternate screen, any stray print from this independent task would
+/// scribble over the TUI's drawn frame. The errors it would have reported are
+/// already non-fatal ("confirmations are optional, recording continues"), so
+/// quiet just means the operator does not see them until they check the log
+/// with signal-mode off.
 fn spawn_price_poller(
     chrome_port: Option<u16>,
     pairs: tokio::sync::watch::Receiver<Vec<String>>,
     out: tokio::sync::mpsc::Sender<(i64, Vec<price::PairPrice>)>,
+    quiet: bool,
 ) -> tokio::task::JoinHandle<()> {
     let every = std::env::var("PRICE_POLL_MS")
         .ok()
@@ -180,7 +215,9 @@ fn spawn_price_poller(
         .unwrap_or(PRICE_POLL_DEFAULT_MS);
     tokio::spawn(async move {
         let Some(port) = chrome_port else {
-            println!("  price     no confirmations: they need the bot's Chrome window (AXIOM_LOGIN=chrome)");
+            if !quiet {
+                println!("  price     no confirmations: they need the bot's Chrome window (AXIOM_LOGIN=chrome)");
+            }
             return;
         };
         if every == 0 {
@@ -201,7 +238,7 @@ fn spawn_price_poller(
             }
             let Some(ws) = page_ws.clone() else {
                 errors += 1;
-                if errors % 20 == 1 {
+                if !quiet && errors % 20 == 1 {
                     println!("  price     no axiom.trade tab in the bot's Chrome window; confirmations paused");
                 }
                 continue;
@@ -215,13 +252,15 @@ fn spawn_price_poller(
                     }
                 }
                 Err(price::PriceError::Unauthorized) => {
-                    println!("  price     confirmation polling stopped: session refused (not refreshing it here)");
+                    if !quiet {
+                        println!("  price     confirmation polling stopped: session refused (not refreshing it here)");
+                    }
                     return;
                 }
                 Err(e) => {
                     errors += 1;
                     page_ws = None; // re-resolve the tab next time
-                    if errors % 20 == 1 {
+                    if !quiet && errors % 20 == 1 {
                         println!("  price     poll failed ({e}); confirmations are optional, recording continues");
                     }
                 }
@@ -375,6 +414,7 @@ async fn run(minutes: Option<u64>, signal_mode: bool) -> Result<(), Box<dyn std:
         );
     }
     let mut scanner = signal_mode.then(axiomtrade_rs::tape::signal_mode::SignalScanner::new);
+    let mut tui: Option<axiomtrade_rs::tape::signal_tui::SignalTui> = None;
 
     let method = std::env::var("AXIOM_LOGIN").unwrap_or_default();
     let stop = Arc::new(AtomicBool::new(false));
@@ -395,13 +435,24 @@ async fn run(minutes: Option<u64>, signal_mode: bool) -> Result<(), Box<dyn std:
         .map(|c| c.port);
 
     let mut writer = TapeWriter::new(journal, FLUSH_AT);
-    let mut subs = PairSubscriptions::new(MAX_PAIRS, PAIR_IDLE.as_millis() as i64);
+    let mut subs = PairSubscriptions::new(MAX_PAIRS, PAIR_IDLE.as_millis() as i64)
+        .with_migrated(MIGRATED_SLOTS, MIGRATED_IDLE.as_millis() as i64);
+    // `new_pairs` and `migrations` announce the same destination in the same
+    // instant (measured delta: 0.0 s) and their order is not guaranteed, so
+    // both halves are remembered and whichever lands second does the work.
+    let mut migrated_to: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut pair_protocol: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let began = Instant::now();
     let deadline = minutes.map(|m| began + Duration::from_secs(m * 60));
     let mut unparsed: u64 = 0;
     let mut reconnects: u32 = 0;
     let mut failures: u32 = 0;
     let mut first = true;
+    // How often the sell-alert box polls Axiom's own PnL row — only while an
+    // alert is marked bought (`SignalTui::has_bought_alert`), so this costs
+    // nothing the rest of the time.
+    const POSITION_POLL_EVERY: Duration = Duration::from_secs(3);
+    let mut last_position_poll = Instant::now() - POSITION_POLL_EVERY;
 
     // Each pass: log in, connect, subscribe, record until the connection
     // drops. A drop reconnects with backoff; Ctrl-C or the time limit ends it.
@@ -501,24 +552,50 @@ async fn run(minutes: Option<u64>, signal_mode: bool) -> Result<(), Box<dyn std:
         }
         first = false;
 
+        // Hand the screen to the dashboard now that the ordinary startup /
+        // reconnect messages above have printed. Falls back to the plain
+        // print-per-alert path if the terminal cannot take raw mode (stdout
+        // piped to a file, a non-interactive shell) — recording is unaffected
+        // either way.
+        if signal_mode {
+            match tui.as_mut() {
+                Some(t) => {
+                    if let Err(e) = t.resume() {
+                        println!("  signal    could not reclaim the terminal ({e}); alerts will print plainly");
+                        tui = None;
+                    }
+                }
+                None => match axiomtrade_rs::tape::signal_tui::SignalTui::new() {
+                    Ok(t) => tui = Some(t),
+                    Err(e) => println!("  signal    TUI unavailable ({e}); falling back to plain alerts"),
+                },
+            }
+        }
+
         let mut last_flush = Instant::now();
         let mut last_status = Instant::now();
         let mut last_frame = Instant::now();
+        // Sleep detection, paired: `Instant` is monotonic and does NOT advance
+        // while the machine is suspended, `SystemTime` does. Their divergence
+        // across one tick is how long we were unconscious.
+        let mut last_tick = (Instant::now(), now_ms());
 
         // Mark confirmation, on its own task: a request takes ~90 ms and can
         // take a second, and the frame loop must never wait on it. The loop
         // publishes the pairs it is following; the task answers with prices.
         let (pairs_tx, pairs_rx) = tokio::sync::watch::channel(subs.active_pairs());
         let (prices_tx, mut prices_rx) = tokio::sync::mpsc::channel(16);
-        let poller = spawn_price_poller(chrome_port, pairs_rx, prices_tx);
+        let poller = spawn_price_poller(chrome_port, pairs_rx, prices_tx, tui.is_some());
         let mut polled: u64 = 0;
 
         let dropped: String = loop {
             if stop.load(Ordering::Relaxed) {
+                drop(tui.take()); // restore the terminal before the final report prints
                 println!("\n  Ctrl-C — flushing.");
                 break 'session;
             }
             if deadline.is_some_and(|d| Instant::now() >= d) {
+                drop(tui.take());
                 println!("\n  time limit reached — flushing.");
                 break 'session;
             }
@@ -542,16 +619,56 @@ async fn run(minutes: Option<u64>, signal_mode: bool) -> Result<(), Box<dyn std:
                                         subs.touch(pair, recv);
                                         if let Some(scanner) = scanner.as_mut() {
                                             if let Some(sig) = scanner.on_frame(&kind, pair, content, recv) {
-                                                axiomtrade_rs::tape::signal_mode::print_alert(&sig);
+                                                match tui.as_mut() {
+                                                    Some(t) => t.record_alert(sig, recv),
+                                                    None => axiomtrade_rs::tape::signal_mode::print_alert(&sig),
+                                                }
                                             }
                                         }
                                     }
                                     // Discover pairs and widen the tape.
                                     if kind == RoomKind::NewPairs {
                                         if let Some(pair) = pair_from_new_pairs(content) {
-                                            for r in subs.admit(&pair, recv) {
+                                            let proto = content
+                                                .get("protocol")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or_default()
+                                                .to_string();
+                                            let priority = MIGRATED_PROTOCOLS.contains(&proto.as_str())
+                                                && migrated_to.contains(&pair);
+                                            pair_protocol.insert(pair.clone(), proto);
+                                            let rooms = if priority {
+                                                subs.admit_migrated(&pair, recv)
+                                            } else {
+                                                subs.admit(&pair, recv)
+                                            };
+                                            for r in rooms {
                                                 sink.send(Message::Text(OutboundFrame::Join { room: r }.to_json()))
                                                     .await?;
+                                            }
+                                        }
+                                    }
+                                    // A migration completed. Protect its
+                                    // destination: on the 2026-09-21 tape only
+                                    // 15% of migrations kept a slot long enough
+                                    // to print, which is why W3A had nothing to
+                                    // measure.
+                                    if kind == RoomKind::Migrations {
+                                        if let Some(to) = content.get("to").and_then(Value::as_str) {
+                                            migrated_to.insert(to.to_string());
+                                            let known_good = pair_protocol
+                                                .get(to)
+                                                .is_some_and(|p| MIGRATED_PROTOCOLS.contains(&p.as_str()));
+                                            // Unknown protocol means `new_pairs`
+                                            // has not landed yet; it will read
+                                            // `migrated_to` and admit correctly.
+                                            if known_good {
+                                                for r in subs.promote(to, recv) {
+                                                    sink.send(Message::Text(
+                                                        OutboundFrame::Join { room: r }.to_json(),
+                                                    ))
+                                                    .await?;
+                                                }
                                             }
                                         }
                                     }
@@ -595,13 +712,170 @@ async fn run(minutes: Option<u64>, signal_mode: bool) -> Result<(), Box<dyn std:
                 last_flush = Instant::now();
             }
 
+            // Did the machine just sleep? Every multi-minute hole in the
+            // 2026-09-21 tape was this, not a fault: an 8h44m one was the lid
+            // closing. `STALE_AFTER` cannot catch it, because `last_frame` is
+            // an `Instant` and suspended time never reaches it — correct
+            // behaviour that happens to be blind here. Recording the event
+            // makes a gap self-explanatory instead of needing `pmset -g log`,
+            // and the socket is certainly dead, so reconnect now rather than
+            // waiting out a staleness clock that just restarted.
+            let slept_ms = (now_ms() - last_tick.1) - last_tick.0.elapsed().as_millis() as i64;
+            last_tick = (Instant::now(), now_ms());
+            if slept_ms >= SLEEP_DETECT_MS {
+                log_event(&mut writer, "slept", &format!("{:.0}s suspended", slept_ms as f64 / 1000.0))?;
+                writer.flush()?;
+                break format!("machine slept for {:.0}s", slept_ms as f64 / 1000.0);
+            }
+
             // `sol-slot` alone ticks several times a second, so total silence
             // is a dead connection, not a quiet market. Reconnect.
             if last_frame.elapsed() >= STALE_AFTER {
                 break format!("no frames for {}s", STALE_AFTER.as_secs());
             }
 
-            if last_status.elapsed() >= STATUS_EVERY {
+            // The dashboard redraws on its own cadence (`maybe_draw`
+            // self-throttles), checked every tick rather than only every
+            // `STATUS_EVERY` so the quit key and a fresh alert both feel
+            // immediate. With no TUI, the plain 15 s status line is unchanged.
+            // Read any pending key/click first, as a short-lived borrow: the
+            // navigate call below is async, and a `&mut SignalTui` cannot be
+            // held across that await while also being re-borrowed after it.
+            let tui_action = match tui.as_mut() {
+                Some(t) => t.poll_input(&stop)?,
+                None => axiomtrade_rs::tape::signal_tui::TuiAction::None,
+            };
+            match tui_action {
+                axiomtrade_rs::tape::signal_tui::TuiAction::OpenPair { pair, pool_sol } => {
+                    let nav_result = match chrome_port {
+                        Some(port) => axiomtrade_rs::tape::signal_tui::navigate_to_pair(port, &pair).await,
+                        None => Err("no bot Chrome window configured (AXIOM_LOGIN=chrome)".to_string()),
+                    };
+                    // Page.navigate returns as soon as Chrome ACCEPTS the
+                    // navigation, not once the new page has actually loaded and
+                    // its SPA has mounted — reading the page immediately after
+                    // was landing mid-navigation and finding nothing. This is a
+                    // blunt fixed wait rather than polling for a ready signal
+                    // this repo hasn't verified exists; it only costs time on an
+                    // occasional, operator-triggered action, and frames arriving
+                    // during it queue in the socket rather than being lost.
+                    if nav_result.is_ok() {
+                        tokio::time::sleep(Duration::from_millis(1500)).await;
+                    }
+                    // Best-effort: the settings panel may not be open on the new
+                    // page, in which case this reports which field(s) it could
+                    // not find rather than pretending it worked. Either way,
+                    // nothing here clicks Buy — that stays the operator's call.
+                    let preset_result = match chrome_port {
+                        Some(port) => axiomtrade_rs::tape::signal_tui::write_suggested_presets(port, pool_sol).await,
+                        None => Err("no bot Chrome window configured".to_string()),
+                    };
+                    let wallet_sol = match chrome_port {
+                        Some(port) => axiomtrade_rs::tape::signal_tui::read_wallet_balance_sol(port).await.ok(),
+                        None => None,
+                    };
+                    let nav_ok = nav_result.is_ok();
+                    if let Some(t) = tui.as_mut() {
+                        let nav_msg = match nav_result {
+                            Ok(()) => format!("opened {pair}"),
+                            Err(e) => format!("open failed: {e}"),
+                        };
+                        let preset_msg = match preset_result {
+                            Ok(applied) => applied,
+                            Err(e) => format!("presets not applied ({e})"),
+                        };
+                        // 1% of the LIVE wallet balance: prudent, bounded
+                        // position sizing — NOT a claim that this size (or
+                        // any size) makes the trade profitable. Nothing sizes
+                        // a "profitable" clip; the strategy's own measured
+                        // expectancy is negative regardless of clip size.
+                        let wallet_msg = match wallet_sol {
+                            Some(sol) => format!("  |  wallet {sol:.3} SOL  |  risk-sized clip {:.4} SOL (1% of balance, not a profit guarantee)", (sol * 0.01).max(0.001)),
+                            None => String::new(),
+                        };
+                        t.note(format!("{nav_msg}  |  {preset_msg}{wallet_msg}"));
+                        // The position row belongs to whichever page is open now,
+                        // so PnL polling should track this pair from here on.
+                        if nav_ok {
+                            t.set_last_opened(pair.clone());
+                        }
+                    }
+                }
+                axiomtrade_rs::tape::signal_tui::TuiAction::MarkBought { pair, pool_sol, flow_skew_sol, top_holder_dump_pct, at_ms } => {
+                    // See signal_tui's module doc: deliberately its own
+                    // record kind, never journal::FillRecord — this is a
+                    // keypress and Axiom's displayed PnL, not a verified
+                    // on-chain fill.
+                    let content = serde_json::json!({
+                        "event": "manual_entry", "pair": pair, "bought_at_ms": at_ms,
+                        "pool_sol": pool_sol, "flow_skew_sol": flow_skew_sol, "top_holder_dump_pct": top_holder_dump_pct,
+                    });
+                    let raw = serde_json::json!({ "room": format!("manual_entry:{pair}"), "content": content }).to_string();
+                    writer.record(&format!("manual_entry:{pair}"), &content, &raw, at_ms)?;
+                    if let Some(t) = tui.as_mut() {
+                        t.note(format!("marked bought: {pair} (journaled)"));
+                    }
+                }
+                axiomtrade_rs::tape::signal_tui::TuiAction::ClearBought { pair, last_pnl_pct, in_trade_s, at_ms } => {
+                    let content = serde_json::json!({
+                        "event": "manual_exit", "pair": pair, "cleared_at_ms": at_ms,
+                        "in_trade_s": in_trade_s, "last_pnl_pct": last_pnl_pct,
+                    });
+                    let raw = serde_json::json!({ "room": format!("manual_exit:{pair}"), "content": content }).to_string();
+                    writer.record(&format!("manual_exit:{pair}"), &content, &raw, at_ms)?;
+                    if let Some(t) = tui.as_mut() {
+                        t.note(format!("cleared bought mark: {pair} (journaled)"));
+                    }
+                }
+                axiomtrade_rs::tape::signal_tui::TuiAction::None => {}
+            }
+
+            // The sell-alert box: only while something is marked bought, and
+            // no more often than POSITION_POLL_EVERY. Read-only — this can
+            // only ring the bell and update a display, never place an order.
+            let should_poll_position = tui.as_ref().is_some_and(|t| t.has_bought_alert()) && last_position_poll.elapsed() >= POSITION_POLL_EVERY;
+            if should_poll_position {
+                last_position_poll = Instant::now();
+                if let Some(port) = chrome_port {
+                    if let Ok(pnl) = axiomtrade_rs::tape::signal_tui::read_position_pnl(port).await {
+                        // Same manual_* record kind as MarkBought/ClearBought
+                        // — Axiom's own displayed PnL, journaled as a time
+                        // series, never as journal::FillRecord (see
+                        // signal_tui's module doc).
+                        if let Some(pair) = tui.as_ref().and_then(|t| t.last_opened_pair()) {
+                            let now = now_ms();
+                            let content = serde_json::json!({
+                                "event": "manual_pnl", "pair": pair, "pnl_sol": pnl.pnl_sol, "pnl_pct": pnl.pnl_pct,
+                            });
+                            let raw = serde_json::json!({ "room": format!("manual_pnl:{pair}"), "content": content }).to_string();
+                            writer.record(&format!("manual_pnl:{pair}"), &content, &raw, now)?;
+                        }
+                        if let Some(t) = tui.as_mut() {
+                            t.apply_position_pnl(pnl);
+                        }
+                    }
+                }
+            }
+
+            if let Some(t) = tui.as_mut() {
+                if let Some(scanner) = scanner.as_ref() {
+                    t.update_pairs(scanner.snapshot());
+                }
+                let secs = began.elapsed().as_secs().max(1);
+                let total = writer.total_written + writer.pending() as u64;
+                t.update_status(axiomtrade_rs::tape::signal_tui::StatusLine {
+                    journal_path: journal_path.clone(),
+                    uptime_secs: secs,
+                    total_frames: total,
+                    frames_per_sec: total as f64 / secs as f64,
+                    pairs_active: subs.len(),
+                    pairs_capacity: MAX_PAIRS,
+                    pairs_joined: subs.joined_total(),
+                    pairs_retired: subs.evicted_total() as usize,
+                    price_checks: polled,
+                });
+                t.maybe_draw()?;
+            } else if last_status.elapsed() >= STATUS_EVERY {
                 let secs = began.elapsed().as_secs().max(1);
                 let total = writer.total_written + writer.pending() as u64;
                 println!(
@@ -619,11 +893,17 @@ async fn run(minutes: Option<u64>, signal_mode: bool) -> Result<(), Box<dyn std:
         };
 
         poller.abort();
+        // Give the screen back for the plain reconnect/backoff messages below;
+        // `resume` reclaims it once resubscribed, further up this loop.
+        if let Some(t) = tui.as_mut() {
+            let _ = t.suspend();
+        }
         log_event(&mut writer, "connection_lost", &dropped)?;
         writer.flush()?;
         reconnects += 1;
         println!("\n  connection lost: {dropped}. Reconnecting (#{reconnects}).");
         if !backoff(&mut failures, &stop).await {
+            drop(tui.take());
             break 'session;
         }
     }
