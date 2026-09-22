@@ -129,6 +129,23 @@ impl PortfolioClient {
     ///
     /// Gets the user's portfolio summary.
     ///
+    /// # ⚠ Known hazard: the request body lies about balances
+    ///
+    /// The POST body below sends `totalSolBalance: 0` and an empty
+    /// `tokenAddressToAmountMap` for every call, regardless of what the
+    /// wallets actually hold — see the TODO a few lines down. These are
+    /// supposed to be computed from `/batched-sol-balance` and
+    /// `/batched-wallet-token-accounts`, which this function does not call.
+    ///
+    /// **It is not known whether `/portfolio-v5` trusts these client-supplied
+    /// numbers or derives them server-side.** If it trusts them, every call
+    /// through this function is asking the server to treat the wallet as
+    /// holding zero SOL and zero tokens, and whatever the response reflects
+    /// back may be wrong in ways that look plausible. This has not been
+    /// verified against the live endpoint (see TODOS.md, "Pre-existing repo
+    /// defects" — don't use these numbers for sizing or risk until it has
+    /// been).
+    ///
     /// # Arguments
     ///
     /// * `wallet_addresses` - &[String] - Array of Solana wallet addresses to get portfolio for
