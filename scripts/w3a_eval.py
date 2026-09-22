@@ -33,6 +33,7 @@ so old and new tape are never mixed.
 import argparse
 import bisect
 import json
+import random
 import sqlite3
 import statistics as st
 from collections import Counter, defaultdict
@@ -76,6 +77,23 @@ MAX_ENTRY_LAG_MS = 120_000
 MIN_COVERAGE = 0.8
 
 HORIZONS_MIN = (5, 15, 30)
+
+#: Width of a time-window cluster for the bootstrap.
+#:
+#: Returns are not independent draws: Pump AMM seeds every migration from an
+#: identical initial reserve ratio, and migrations close in time share a market
+#: minute. Measured on pre-patch tape, mean within-burst stdev of 5-min returns
+#: was 29.1pp against 81.5pp overall, so the correlation is real.
+#:
+#: Clustering by TOKEN is a no-op here: evaluate() emits one row per token, so
+#: every cluster has size 1 and the bootstrap reduces to i.i.d. resampling
+#: (verified identical to the last decimal).
+#:
+#: Chaining by inter-migration gap DEGENERATES on clean tape. Post-patch the
+#: median gap between migrations is 58 s, so a 5-minute chain rule collapsed 30
+#: rows into ONE cluster. Fixed windows do not have that failure mode: cluster
+#: count grows with elapsed time rather than collapsing as capture improves.
+CLUSTER_WINDOW_MS = 15 * 60_000
 
 #: Fees-only round trip by clip, from src/cost. A floor, not the whole cost:
 #: impact, latency and the AMM's own LP fee are extra.
@@ -140,6 +158,47 @@ def covered_split(conn, since_ms, fraction=0.70):
             return s + (target - acc)
         acc += e - s
     return sessions[-1][1]
+
+
+def time_window_clusters(rows, mig, window_ms=CLUSTER_WINDOW_MS):
+    """pair -> cluster id, by fixed wall-clock window of the migration instant."""
+    return {r["pair"]: mig[r["pair"]] // window_ms for r in rows}
+
+
+def cluster_bootstrap_median_ci(values, cluster_keys, n_boot=10_000, alpha=0.05, seed=0):
+    """Percentile bootstrap CI for the MEDIAN, resampling whole CLUSTERS.
+
+    Resampling rows would treat correlated observations as independent and
+    overstate precision on a thin sample, which is how a thin sample
+    manufactures a confident-looking interval.
+
+    Reports `n_clusters` beside `n_obs` because a cluster bootstrap's precision
+    is governed by cluster COUNT, not row count. A cell with 25 rows in 7
+    clusters carries roughly 7 observations' worth of information, and that
+    must be visible in the output rather than left to be inferred.
+    """
+    by_cluster = defaultdict(list)
+    for v, k in zip(values, cluster_keys):
+        by_cluster[k].append(v)
+    clusters = list(by_cluster.values())
+    n_clusters, n_obs = len(clusters), len(values)
+    if n_clusters == 0:
+        return None
+    rng = random.Random(seed)
+    medians = []
+    for _ in range(n_boot):
+        sample = []
+        for _ in range(n_clusters):
+            sample.extend(clusters[rng.randrange(n_clusters)])
+        medians.append(st.median(sample))
+    medians.sort()
+    lo = medians[int((alpha / 2) * n_boot)]
+    hi = medians[int((1 - alpha / 2) * n_boot) - 1]
+    return {
+        "median": st.median(values), "ci_lo": lo, "ci_hi": hi,
+        "n_obs": n_obs, "n_clusters": n_clusters,
+        "excludes_zero": (lo > 0) or (hi < 0),
+    }
 
 
 def load(conn, since_ms):
@@ -263,6 +322,10 @@ def main():
                     help="epoch ms of the migration-priority cutover")
     ap.add_argument("--min-n", type=int, default=0,
                     help="exit 1 if the best-covered horizon has fewer clean samples")
+    ap.add_argument("--min-clusters", type=int, default=0,
+                    help="exit 1 unless the 5-min cells reach this many time-window "
+                         "clusters in BOTH periods. Row count without elapsed time "
+                         "buys no independent information.")
     args = ap.parse_args()
 
     conn = sqlite3.connect(f"file:{args.journal}?mode=ro", uri=True)
@@ -359,6 +422,28 @@ def main():
     print("     still trading minutes later. That flatters returns. Treat any")
     print("     positive band as a hypothesis to test, not a measured edge.")
 
+    # Condition 3 of the pre-registered rule: a cluster bootstrap CI on the
+    # MEDIAN that excludes zero, in both periods. n_clusters is printed beside
+    # n_obs because it, not n_obs, governs precision.
+    print("\n  === CLUSTER BOOTSTRAP CI (median, 15-min windows) ===")
+    clus = time_window_clusters(rows, mig)
+    boot_ok = {}
+    for label, subset in (("blind <1s", blind), ("covered 1s+", covered)):
+        for h in HORIZONS_MIN:
+            for pname, sel in (("train", lambda r: r["t0"] < split_ms),
+                               ("held", lambda r: r["t0"] >= split_ms)):
+                g = [r for r in subset if r.get(h) is not None and sel(r)]
+                if len(g) < 5:
+                    continue
+                res = cluster_bootstrap_median_ci([r[h] for r in g], [clus[r["pair"]] for r in g])
+                boot_ok[(label, h, pname)] = res["excludes_zero"]
+                print(f"    {label:<12} {h:>2}min {pname:<6} n_obs={res['n_obs']:<4} "
+                      f"n_clusters={res['n_clusters']:<4} median {res['median']*100:>+7.2f}%  "
+                      f"CI [{res['ci_lo']*100:>+7.2f}%, {res['ci_hi']*100:>+7.2f}%]  "
+                      f"{'excludes 0' if res['excludes_zero'] else 'INCLUDES 0'}")
+    print("    !! n_clusters, not n_obs, is the information content. Few clusters")
+    print("       means a wide CI no matter how many rows were collected.")
+
     print(f"\n  VERDICT: {'a cell clears in both periods' if any_clear else 'NOTHING CLEARS'}")
     if not c1 and m_cov:
         print("  The COVERED cohort is the best case: it is the only one where the")
@@ -367,6 +452,18 @@ def main():
     if args.min_n and best_n < args.min_n:
         print(f"  !! {best_n} < --min-n {args.min_n}: not yet a verdict.")
         return 1
+    if args.min_clusters:
+        worst = None
+        for pname, sel in (("train", lambda r: r["t0"] < split_ms),
+                           ("held", lambda r: r["t0"] >= split_ms)):
+            g = [r for r in blind if r.get(5) is not None and sel(r)]
+            nc = len({clus[r["pair"]] for r in g}) if g else 0
+            worst = nc if worst is None else min(worst, nc)
+        if worst is not None and worst < args.min_clusters:
+            print(f"  !! {worst} clusters in the thinner period < --min-clusters "
+                  f"{args.min_clusters}: the sample spans too little TIME, whatever "
+                  f"its row count. Keep recording.")
+            return 1
     return 0
 
 

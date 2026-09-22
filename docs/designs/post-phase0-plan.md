@@ -403,9 +403,42 @@ structurally inflated and non-independent across tokens.
    total friction at a 0.25 SOL clip against an 8.4% fees-only figure, so unmodelled
    impact, latency and LP fee run roughly 70% on top. At a 1.0 SOL clip that means a
    median above ~7.0%.
-2. `n >= 30` per period, counted **after** filtering.
-3. A **cluster bootstrap CI excluding zero**, clustered by token rather than by trade.
+2. `n >= 30` per period, counted **after** filtering, **and `n_clusters >= 10` per
+   period**. See the amendment below.
+3. A **cluster bootstrap CI excluding zero**, clustered by 15-minute time window.
    Plain resampling would overstate precision given the shared seed price.
+
+#### AMENDMENT, same day, before any clean-tape result was seen
+
+Two corrections, both of which make the bar **stricter**. Recording them because
+amending a pre-registration is exactly how goalposts move, and the direction of the
+change is the evidence that it is not what happened here.
+
+**(a) Cluster by time window, not by token.** Clustering by token is a *no-op* on this
+pipeline: `evaluate()` emits one row per token, so every cluster has size 1 and the
+bootstrap silently reduces to plain i.i.d. resampling (verified identical to the last
+decimal). The correlation from Pump AMM's shared seed price does not appear as
+within-token replication; it appears across tokens sharing a market minute. Clustering
+by 15-minute window is the structure that captures it, and it produces *wider* intervals
+than the token version it replaces.
+
+Gap-chaining was considered and rejected: post-patch the median gap between migrations
+is 58 s, so a 5-minute chain rule collapsed 30 rows into **one** cluster. Fixed windows
+grow their cluster count with elapsed time instead of collapsing as capture improves.
+
+**(b) Row count is not the collection target. Elapsed time is.** A cluster bootstrap's
+precision is governed by cluster count, not row count. The clean sample currently holds
+30 rows in **3** clusters. Reaching n=100 in ~100 minutes would give roughly 7 clusters,
+and a 7-cluster CI is wide enough that condition 3 could fail regardless of whether an
+effect exists — the test would be unable to answer either way.
+
+So the gate now requires `n_clusters >= 10` in **both** periods, which the arithmetic
+prices honestly: the held-out period is 30% of covered time, so 10 clusters at 15 minutes
+each needs ~150 minutes of held-out span and therefore **~8 hours of continuous
+recording**, not the ~70 minutes the row-count target implied.
+
+That is the real cost of answering this question properly, and it is worth stating
+plainly rather than discovering it after a verdict has been read off an underpowered CI.
 4. The sign holds in both periods. One period clearing while the other does not is a
    FAIL, on the same rule that closed `buy_accel` and `reserve_flow_gap`.
 
