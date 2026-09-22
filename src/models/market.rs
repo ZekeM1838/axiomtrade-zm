@@ -6,11 +6,17 @@ pub struct TrendingToken {
     pub symbol: String,
     pub name: String,
     pub price_usd: f64,
-    pub price_change_24h: f64,
-    pub price_change_7d: f64,
-    pub volume_24h: f64,
-    pub market_cap: f64,
-    pub holders: u64,
+    /// From `/meme-trending`'s `marketCapPercentChange`. Market-cap change,
+    /// not price change — for a token with constant supply the two move
+    /// together, but they are not the same quantity in general.
+    pub market_cap_change_24h_pct: f64,
+    pub volume_24h_sol: f64,
+    pub market_cap_sol: f64,
+    /// From `/meme-trending`'s `top10Holders`: the share of supply held by
+    /// the top 10 holders, 0-100 (see `strategy/gate.rs`'s
+    /// `top10_holders_pct`, measured the same way elsewhere). Not a holder
+    /// count.
+    pub top10_holder_pct: f64,
     pub rank: u32,
     pub logo_uri: Option<String>,
 }
@@ -109,14 +115,16 @@ pub struct PricePoint {
     pub volume: f64,
 }
 
+/// Built from `/meme-trending`, which returns one page of trending tokens —
+/// there is no whole-market-statistics endpoint. Every field here covers
+/// only that page, not the whole market.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MarketStats {
-    pub total_volume_24h: f64,
-    pub total_market_cap: f64,
-    pub active_traders_24h: u64,
-    pub total_transactions_24h: u64,
+    /// Sum of `volumeSol` over the trending page.
+    pub trending_volume_24h_sol: f64,
+    /// Sum of `marketCapSol` over the trending page.
+    pub trending_market_cap_sol: f64,
     pub trending_tokens_count: u32,
-    pub new_tokens_24h: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -41,10 +41,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                     
                     println!("   Price: ${:.8}", token.price_usd);
-                    println!("   Change 24h: {:.2}%", token.price_change_24h);
-                    println!("   Volume: ${:.2}", token.volume_24h);
-                    println!("   Market Cap: ${:.2}", token.market_cap);
-                    println!("   Holders: {}", token.holders);
+                    println!("   Mkt cap change 24h: {:.2}%", token.market_cap_change_24h_pct);
+                    println!("   Volume 24h: {:.2} SOL", token.volume_24h_sol);
+                    println!("   Market Cap: {:.2} SOL", token.market_cap_sol);
+                    println!("   Top 10 holder concentration: {:.1}%", token.top10_holder_pct);
                     
                     // Risk assessment
                     assess_token_risk(token);
@@ -96,24 +96,25 @@ fn assess_token_risk(token: &axiomtrade_rs::models::market::TrendingToken) {
     let mut risk_factors = Vec::new();
     
     // Volume/Market Cap ratio
-    let vol_to_mcap = token.volume_24h / token.market_cap;
+    let vol_to_mcap = token.volume_24h_sol / token.market_cap_sol;
     if vol_to_mcap > 1.0 {
         risk_factors.push("High volume/mcap ratio");
     }
-    
-    // Extreme price movements
-    if token.price_change_24h.abs() > 100.0 {
-        risk_factors.push("Extreme price volatility");
+
+    // Extreme market-cap swings
+    if token.market_cap_change_24h_pct.abs() > 100.0 {
+        risk_factors.push("Extreme market-cap swing");
     }
-    
+
     // Very small market cap
-    if token.market_cap < 100000.0 {
+    if token.market_cap_sol < 100000.0 {
         risk_factors.push("Very small market cap");
     }
-    
-    // Low holder count
-    if token.holders < 50 {
-        risk_factors.push("Low holder count");
+
+    // High ownership concentration: the top 10 holders control more than
+    // half the supply, so a handful of wallets can move the price alone.
+    if token.top10_holder_pct > 50.0 {
+        risk_factors.push("High ownership concentration");
     }
     
     if !risk_factors.is_empty() {
@@ -125,22 +126,22 @@ fn assess_token_risk(token: &axiomtrade_rs::models::market::TrendingToken) {
 
 fn analyze_market_trends(tokens: &[axiomtrade_rs::models::market::TrendingToken], timeframe: &str) {
     let total_tokens = tokens.len();
-    let gainers = tokens.iter().filter(|t| t.price_change_24h > 0.0).count();
+    let gainers = tokens.iter().filter(|t| t.market_cap_change_24h_pct > 0.0).count();
     let losers = total_tokens - gainers;
-    
+
     let avg_change: f64 = tokens.iter()
-        .map(|t| t.price_change_24h)
+        .map(|t| t.market_cap_change_24h_pct)
         .sum::<f64>() / total_tokens as f64;
-    
+
     let total_volume: f64 = tokens.iter()
-        .map(|t| t.volume_24h)
+        .map(|t| t.volume_24h_sol)
         .sum();
-    
+
     println!("Market Summary for {}:", timeframe);
     println!("  Gainers: {} ({:.1}%)", gainers, (gainers as f64 / total_tokens as f64) * 100.0);
     println!("  Losers: {} ({:.1}%)", losers, (losers as f64 / total_tokens as f64) * 100.0);
-    println!("  Average change: {:.2}%", avg_change);
-    println!("  Total volume: ${:.2}", total_volume);
+    println!("  Average mkt cap change: {:.2}%", avg_change);
+    println!("  Total volume: {:.2} SOL", total_volume);
     
     // Market sentiment
     if avg_change > 5.0 {
@@ -165,12 +166,12 @@ fn find_consistent_trends<'a>(
             .find(|lt| lt.symbol == st_token.symbol) {
             
             // Check if trending in same direction
-            let st_positive = st_token.price_change_24h > 0.0;
-            let lt_positive = lt_token.price_change_24h > 0.0;
-            
-            if st_positive == lt_positive && 
-               st_token.price_change_24h.abs() > 10.0 &&
-               lt_token.price_change_24h.abs() > 10.0 {
+            let st_positive = st_token.market_cap_change_24h_pct > 0.0;
+            let lt_positive = lt_token.market_cap_change_24h_pct > 0.0;
+
+            if st_positive == lt_positive &&
+               st_token.market_cap_change_24h_pct.abs() > 10.0 &&
+               lt_token.market_cap_change_24h_pct.abs() > 10.0 {
                 consistent.push(st_token);
             }
         }
@@ -184,19 +185,21 @@ async fn analyze_opportunities(tokens: &[axiomtrade_rs::models::market::Trending
     let opportunities: Vec<_> = tokens.iter()
         .filter(|token| {
             // Reasonable market cap
-            let reasonable_mcap = token.market_cap > 1000000.0 && token.market_cap < 100000000.0;
-            
+            let reasonable_mcap = token.market_cap_sol > 1000000.0 && token.market_cap_sol < 100000000.0;
+
             // Moderate positive momentum
-            let good_momentum = token.price_change_24h > 5.0 && 
-                               token.price_change_24h < 50.0;
-            
+            let good_momentum = token.market_cap_change_24h_pct > 5.0 &&
+                               token.market_cap_change_24h_pct < 50.0;
+
             // High volume
-            let high_volume = token.volume_24h > 100000.0;
-            
-            // Good holder count
-            let good_holders = token.holders > 100;
-            
-            reasonable_mcap && good_momentum && high_volume && good_holders
+            let high_volume = token.volume_24h_sol > 100000.0;
+
+            // Well distributed: the top 10 holders control less than 30% of
+            // supply, so no small group of wallets can single-handedly move
+            // the price by exiting.
+            let good_distribution = token.top10_holder_pct < 30.0;
+
+            reasonable_mcap && good_momentum && high_volume && good_distribution
         })
         .collect();
     
@@ -207,19 +210,20 @@ async fn analyze_opportunities(tokens: &[axiomtrade_rs::models::market::Trending
     
     println!("Potential opportunities identified:");
     for (i, token) in opportunities.iter().enumerate() {
-        println!("{}. {} - {:.2}% gain, ${:.2} volume", 
+        println!("{}. {} - {:.2}% mkt cap gain, {:.2} SOL volume",
             i + 1,
             token.symbol,
-            token.price_change_24h,
-            token.volume_24h
+            token.market_cap_change_24h_pct,
+            token.volume_24h_sol
         );
-        
-        // Simple scoring
-        let holders_score = (token.holders as f64 / 500.0).min(5.0);
-        let momentum_score = (token.price_change_24h / 10.0).min(5.0);
-        let volume_score = (token.volume_24h / 500000.0).min(5.0);
-        
-        let total_score = (holders_score + momentum_score + volume_score) / 3.0;
+
+        // Simple scoring. Distribution score rewards LOW concentration:
+        // 0% in the top 10 scores 5.0, 100% scores 0.0.
+        let distribution_score = ((100.0 - token.top10_holder_pct) / 20.0).clamp(0.0, 5.0);
+        let momentum_score = (token.market_cap_change_24h_pct / 10.0).min(5.0);
+        let volume_score = (token.volume_24h_sol / 500000.0).min(5.0);
+
+        let total_score = (distribution_score + momentum_score + volume_score) / 3.0;
         
         println!("   Opportunity score: {:.1}/5.0", total_score);
         

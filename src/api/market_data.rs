@@ -100,11 +100,10 @@ impl MarketDataClient {
                             symbol: item["tokenTicker"].as_str().unwrap_or("").to_string(),
                             name: item["tokenName"].as_str().unwrap_or("").to_string(),
                             price_usd: item["priceUsd"].as_f64().unwrap_or(0.0),
-                            price_change_24h: item["marketCapPercentChange"].as_f64().unwrap_or(0.0),
-                            price_change_7d: 0.0,
-                            volume_24h: item["volumeSol"].as_f64().unwrap_or(0.0),
-                            market_cap: item["marketCapSol"].as_f64().unwrap_or(0.0),
-                            holders: item["top10Holders"].as_f64().unwrap_or(0.0) as u64,
+                            market_cap_change_24h_pct: item["marketCapPercentChange"].as_f64().unwrap_or(0.0),
+                            volume_24h_sol: item["volumeSol"].as_f64().unwrap_or(0.0),
+                            market_cap_sol: item["marketCapSol"].as_f64().unwrap_or(0.0),
+                            top10_holder_pct: item["top10Holders"].as_f64().unwrap_or(0.0),
                             rank: 0,
                             logo_uri: item["tokenImage"].as_str().map(|s| s.to_string()),
                         };
@@ -131,48 +130,29 @@ impl MarketDataClient {
         }
     }
 
-    /// Gets detailed information about a specific token.
-    ///
-    /// # Arguments
-    ///
-    /// * `token_symbol` - &str - The token symbol (e.g., "BONK", "SOL", "USDC").
-    ///
-    /// # Returns
-    ///
-    /// Result<TokenInfo, MarketDataError> - Detailed token information.
+    /// Broken: parses `/token-analysis`'s response into `TokenInfo`, a shape
+    /// that actually belongs to `/clipboard-pair-info` (see
+    /// `get_token_info_by_address`, and `TODOS.md` "Pre-existing repo
+    /// defects"). `TokenInfo`'s fields (`liquiditySol`, `pairAddress`,
+    /// `mintAuthority`, ...) were verified against `/clipboard-pair-info`;
+    /// `/token-analysis` returns creator-analysis data instead, shaped like
+    /// `TokenAnalysis`. Calling this against the real endpoint would fail to
+    /// deserialize (or worse, silently succeed against some other response
+    /// shape) rather than return anything meaningful, so it now refuses
+    /// outright instead of making a request that cannot do what it claims.
+    #[deprecated(
+        note = "parsed /token-analysis into /clipboard-pair-info's shape; use get_token_info_by_address (by mint/pair address) or get_token_analysis (by ticker, for creator analysis) instead"
+    )]
     pub async fn get_token_info(
         &mut self,
-        token_symbol: &str,
+        _token_symbol: &str,
     ) -> Result<TokenInfo, MarketDataError> {
-        if token_symbol.is_empty() {
-            return Err(MarketDataError::InvalidTokenMint(
-                "Token symbol cannot be empty".to_string(),
-            ));
-        }
-
-        let url = format!("{}/token-analysis?tokenTicker={}", self.base_url, token_symbol);
-        let response = self
-            .auth_client
-            .make_authenticated_request(reqwest::Method::GET, &url, None)
-            .await?;
-
-        match response.status() {
-            StatusCode::OK => {
-                let token_info = response.json::<TokenInfo>().await?;
-                Ok(token_info)
-            }
-            StatusCode::NOT_FOUND => {
-                Err(MarketDataError::TokenNotFound(token_symbol.to_string()))
-            }
-            StatusCode::UNAUTHORIZED => Err(MarketDataError::AuthError(AuthError::Unauthorized)),
-            status => {
-                let error_text = response.text().await?;
-                Err(MarketDataError::ApiError(format!(
-                    "Failed to get token info: {} - {}",
-                    status, error_text
-                )))
-            }
-        }
+        Err(MarketDataError::ApiError(
+            "get_token_info is broken: it parses /token-analysis's response as if it were \
+             /clipboard-pair-info's shape. Use get_token_info_by_address (mint/pair address) \
+             or get_token_analysis (ticker, creator analysis) instead."
+                .to_string(),
+        ))
     }
 
     /// Gets token creator analysis and related tokens.
@@ -184,6 +164,14 @@ impl MarketDataClient {
     /// # Returns
     ///
     /// Result<TokenAnalysis, MarketDataError> - Creator analysis and related tokens.
+    ///
+    /// # Caveat
+    ///
+    /// This calls the ticker-driven `/token-analysis`. A pairAddress-driven
+    /// variant, `/token-analysis-v2`, was separately measured and found more
+    /// reliable — a wrong ticker changed this endpoint's response by one
+    /// byte (see `strategy/gate.rs`'s `creator_rug_count` field doc).
+    /// Prefer `/token-analysis-v2` where the pair address is already known.
     pub async fn get_token_analysis(
         &mut self,
         token_symbol: &str,
@@ -406,11 +394,14 @@ impl MarketDataClient {
         }
     }
 
-    /// Gets overall market statistics (via trending endpoint).
+    /// Gets aggregate stats over the trending-tokens page. There is no
+    /// whole-market-statistics endpoint, so this is not "the market" — see
+    /// `MarketStats`'s doc comment.
     ///
     /// # Returns
     ///
-    /// Result<MarketStats, MarketDataError> - Market statistics.
+    /// Result<MarketStats, MarketDataError> - Aggregate stats over the
+    /// current trending page.
     pub async fn get_market_stats(&mut self) -> Result<MarketStats, MarketDataError> {
         let url = format!("{}/meme-trending?timePeriod=24h", self.base_url);
         let response = self
@@ -423,22 +414,19 @@ impl MarketDataClient {
                 let json_value = response.json::<serde_json::Value>().await?;
 
                 if let Some(array) = json_value.as_array() {
-                    let total_volume = array
+                    let trending_volume_24h_sol = array
                         .iter()
                         .map(|t| t["volumeSol"].as_f64().unwrap_or(0.0))
                         .sum::<f64>();
-                    let total_market_cap = array
+                    let trending_market_cap_sol = array
                         .iter()
                         .map(|t| t["marketCapSol"].as_f64().unwrap_or(0.0))
                         .sum::<f64>();
 
                     let stats = MarketStats {
-                        total_volume_24h: total_volume,
-                        total_market_cap,
-                        active_traders_24h: array.len() as u64,
-                        total_transactions_24h: array.len() as u64,
+                        trending_volume_24h_sol,
+                        trending_market_cap_sol,
                         trending_tokens_count: array.len() as u32,
-                        new_tokens_24h: array.len() as u32,
                     };
                     Ok(stats)
                 } else {
