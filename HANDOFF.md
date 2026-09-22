@@ -167,7 +167,7 @@ clean sample growing roughly every 15 minutes.
 | Session | Role | Current assignment |
 |---|---|---|
 | trading-63 | **Manager** | Owns the W3A verdict and W4A follow-up; reviews employee branches |
-| trading-37 | Employee | Branch `fix/preexisting-defects` in worktree `../axiomtrade-defects`: the "Pre-existing repo defects" in TODOS.md (RED `test_mobile_detection`, pbkdf2 ignored Result, duplicate `validate_token_mint`, fabricated API stats made honest, info-vs-analysis parse check, fake example results). No push; report back and stand by. |
+| trading-37 | Employee | Standing by. Last assignment (the pre-existing defects) was merged into `phase0-strategy-layer` at 2863eab. |
 | (W4A agent, formerly "trading-c0"?) | Employee | Can't be reached by message; the user relays for it. Told: record W4A as failed, no scaffold, respect the recorder freeze. |
 
 When a session ends, mark its row "ended". The next session reads this table before
@@ -180,6 +180,12 @@ claiming a role.
 - **2026-09-22:** the previous manager (the W4A agent, possibly "trading-c0") stopped
   without a handoff. trading-63 rebuilt context from git log, TODOS.md, data/w3a_result.txt
   and the running processes, then took the manager role, reporting duty included.
+- **2026-09-22:** the manager reviewed trading-37's `fix/preexisting-defects` (6 commits)
+  and fast-forwarded it into `phase0-strategy-layer` at 2863eab. 352 tests pass and the
+  examples build. `get_token_info` is deprecated and refuses to run. The trending and
+  market-stats fields are renamed so their units and scope are honest.
+  `get_trading_limits` refuses to run. **Still open (manager owns it):** the
+  `get_portfolio_summary` request sends fabricated balances (TODOS.md).
 - **2026-09-22 21:26 UTC:** trading-63 found the W3A sample stuck at 30 rows (all
   migrated slots full, zero target-venue captures after about 45 minutes). Fixed the slot
   pool (age limit, 50 of 70 slots, promote quota), 347 tests pass. Restarted the recorder
