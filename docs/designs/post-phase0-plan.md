@@ -331,6 +331,90 @@ clips, positive in **both** periods at one or more horizons, with `n >= 100`.
 **Effort:** CC ~4-6 h measurement on existing tape (partial, limited by session length),
 full answer after W3.0. Human ~1 week.
 
+### RESULT — W3A AS SPECIFIED IS DEAD, 2026-09-22. A narrower successor survives.
+
+**The 15-30 minute swing thesis is closed.** On the cohort where the strategy's own
+filter could even be applied, 15-minute medians run -80% to -91% in both periods. Two
+alternative explanations were tested and both eliminated:
+
+- **Entry timing is not the cause.** Sweeping the entry offset from 2 s to 300 s, a 150x
+  range, leaves 5-minute medians in a -25% to -54% band and 15-minute medians in a -80%
+  to -91% band. No monotonic improvement with delay, so this is not "buying the sniper
+  pop". The price path agrees: the median runs +6.5% at 2 s rising to +25.1% at 120 s,
+  flat-to-rising with no local top to wait out.
+- **Survivorship is not the cause.** Scoring the pairs that fail `MIN_COVERAGE` at their
+  last print instead of dropping them moves the covered cohort from -44.6% to **-47.7%**.
+  The bias was flattering the result, not creating it.
+
+**The population splits in two, and only one half is dead.**
+
+| cohort | 5 min median (survivorship removed) | n | dev_has_sold |
+|---|---|---|---|
+| covered 1s+ | **-47.7%** | 48 | available |
+| blind <1s | **+14.0%** | 49 | **structurally unavailable** |
+
+The blind cohort is stable across the whole entry-offset sweep (+14% to +18% at every
+offset from 2 s to 300 s) and wins 79% of the time. It clears the fees-only floor at
+every clip, and at a 204.6 SOL median entry pool a 1-5 SOL clip is 0.5-2.4% of the pool,
+so it is deployable in principle.
+
+**The depth banding is not separate evidence.** The 200+ SOL band is 100% blind cohort:
+the same population described a second way, not a second signal. It inherits every
+caveat below rather than corroborating anything.
+
+**What stops this being a finding.** Four things, and the first is the worst:
+
+1. **Pump AMM seeds every migration from an identical fixed initial reserve ratio.**
+   Eight distinct tokens migrating up to 39 hours apart share the migration-instant
+   price 4.203835e-07 to seven significant figures. Returns are therefore **not
+   independent across tokens**, so the effective sample size is materially smaller than
+   n=49, and any mean is structurally inflated (it read ~350% at every offset tested).
+2. `dev_has_sold`, the strongest sign-consistent feature in the project, cannot be
+   applied to this cohort at all. Whatever the edge is, it cannot be filtered.
+3. Fat tails in both directions on a thin train/holdout split.
+4. Almost all of it is pre-patch tape, which is a biased sample of migrations.
+
+**Status: W3A's stated thesis is closed. A successor hypothesis — a 5-minute hold on the
+instant-migration cohort — is live and awaiting the clean priority-routed tape**, which
+`scripts/w3a_watch.sh` evaluates automatically at n>=100. That run is the test; this is
+not.
+
+### PRE-REGISTERED DECISION RULE for the successor test
+
+Written before the clean-tape result exists, because this project has twice come close
+to rationalising an artifact into a finding and the only defence that works is fixing the
+bar in advance.
+
+**Population.** Blind <1s cohort, `--since` the migration-priority cutover, filters
+exactly as committed in `scripts/w3a_eval.py`. No relaxing `MIN_POOL_SOL` or
+`MIN_IMPLIED_SUPPLY_FRACTION` to reach a sample size.
+
+**Horizon.** 5 minutes. It is the only one with support; 15 and 30 minutes are already
+closed on the covered cohort and were never populated here.
+
+**Statistic.** Median, in both periods separately. Never the mean: Pump AMM's fixed
+initial reserve ratio makes every migration start from the same price, so the mean is
+structurally inflated and non-independent across tokens.
+
+**PASS requires all four:**
+
+1. Median clears **twice** the fees-only floor in **both** periods. Twice, not once,
+   because fees-only is a floor and not the cost: the Phase 0 sim measured 14.3% of
+   total friction at a 0.25 SOL clip against an 8.4% fees-only figure, so unmodelled
+   impact, latency and LP fee run roughly 70% on top. At a 1.0 SOL clip that means a
+   median above ~7.0%.
+2. `n >= 30` per period, counted **after** filtering.
+3. A **cluster bootstrap CI excluding zero**, clustered by token rather than by trade.
+   Plain resampling would overstate precision given the shared seed price.
+4. The sign holds in both periods. One period clearing while the other does not is a
+   FAIL, on the same rule that closed `buy_accel` and `reserve_flow_gap`.
+
+**Anything else is a FAIL and the roadmap closes terminally.**
+
+**Explicitly not evidence:** the mean at any horizon; the 200+ SOL depth band (it is the
+same population re-described, not corroboration); a result that only appears after a
+filter is loosened; and any cell whose n is reached by merging the two periods.
+
 ### Hypothesis B: LP fee capture, measured rather than assumed
 
 **Thesis.** Stop paying the 14% as a taker. The fee is income to somebody.
