@@ -388,13 +388,32 @@ impl PairSubscriptions {
             return Vec::new();
         }
         self.sweep(now_ms);
-        let room = match tier {
-            // Newborns share only what is left over the reserve.
-            Tier::Normal => self.count(Tier::Normal) < self.cap.saturating_sub(self.reserved),
-            Tier::Migrated => self.active.len() < self.cap || self.evict_stalest_normal(),
+        // Each tier has its own quota and the two sum to exactly `cap`, so the
+        // pool is a hard partition rather than a shared pool with a preference.
+        //
+        // An earlier version checked only the tier's own subcount and never
+        // total occupancy, which let Migrated grow to `cap` while Normal went
+        // on being admitted against its separate quota: `cap` stopped being a
+        // ceiling and the pool could reach `cap + (cap - reserved)`. Both the
+        // quota AND the ceiling are checked now.
+        //
+        // With no reserve set, both quotas are `cap` and the ceiling alone
+        // binds, which is the pre-tier behaviour unchanged.
+        let quota = match tier {
+            Tier::Normal => self.cap.saturating_sub(self.reserved),
+            Tier::Migrated if self.reserved == 0 => self.cap,
+            Tier::Migrated => self.reserved,
         };
-        if !room {
+        if self.count(tier) >= quota {
             return Vec::new();
+        }
+        if self.active.len() >= self.cap {
+            // Only a migration may reclaim a slot, and only from a newborn.
+            // Under a partition this cannot trigger (the quotas sum to `cap`);
+            // it is what keeps the unreserved case behaving as it used to.
+            if tier != Tier::Migrated || !self.evict_stalest_normal() {
+                return Vec::new();
+            }
         }
         self.active.insert(pair.to_string(), Slot { last: now_ms, tier });
         self.joined.insert(pair.to_string());
@@ -415,9 +434,15 @@ impl PairSubscriptions {
         }
         if self.joined.contains(pair) {
             // Joined earlier and since evicted. Its rooms are still live on the
-            // socket, so re-tracking costs no join frame.
+            // socket, so re-tracking costs no join frame. It must still respect
+            // the migrated quota and the cap: re-tracking is a slot like any
+            // other, and skipping the check here was the same overflow
+            // `admit_tier` had.
             self.sweep(now_ms);
-            if self.active.len() < self.cap || self.evict_stalest_normal() {
+            let quota = if self.reserved == 0 { self.cap } else { self.reserved };
+            let within_quota = self.count(Tier::Migrated) < quota;
+            let has_slot = self.active.len() < self.cap || self.evict_stalest_normal();
+            if within_quota && has_slot {
                 self.active.insert(pair.to_string(), Slot { last: now_ms, tier: Tier::Migrated });
             }
             return Vec::new();
@@ -694,6 +719,47 @@ mod tests {
         let mut subs = PairSubscriptions::new(4, 180_000).with_migrated(2, MIG_IDLE);
         assert_eq!(subs.promote("M", 0).len(), 4, "unknown pair is admitted, with its rooms");
         assert_eq!(subs.migrated_len(), 1);
+    }
+
+    /// REGRESSION (found by adversarial review, 2026-09-22). The first version
+    /// checked only each tier's own subcount and never total occupancy, so
+    /// Migrated could fill every slot while Normal went on being admitted
+    /// against its separate quota. `cap` stopped being a ceiling: the pool
+    /// could reach `cap + (cap - reserved)`.
+    ///
+    /// Reproduces the reviewer's exact scenario: cap 4, reserve 2.
+    #[test]
+    fn the_cap_is_a_real_ceiling_across_both_tiers() {
+        let mut subs = PairSubscriptions::new(4, 180_000).with_migrated(2, MIG_IDLE);
+        for p in ["M1", "M2", "M3", "M4"] {
+            subs.admit_migrated(p, 0);
+        }
+        assert_eq!(subs.migrated_len(), 2, "migrated is held to its reserve of 2, not 4");
+
+        assert_eq!(subs.admit("N1", 0).len(), 4);
+        assert_eq!(subs.admit("N2", 0).len(), 4);
+        assert!(subs.admit("N3", 0).is_empty(), "newborn quota is cap - reserved = 2");
+
+        assert_eq!(subs.len(), 4, "total never exceeds cap; previously this reached 6");
+        assert!(subs.at_cap());
+    }
+
+    /// The same ceiling, reached from the other direction, and through the
+    /// promote() re-admit path which had the identical hole.
+    #[test]
+    fn promote_cannot_push_the_pool_past_the_cap() {
+        let mut subs = PairSubscriptions::new(3, 180_000).with_migrated(1, MIG_IDLE);
+        subs.admit("A", 0);
+        subs.admit("B", 0);
+        assert_eq!(subs.len(), 2, "newborn quota is 2");
+        subs.admit_migrated("M", 0);
+        assert_eq!(subs.len(), 3);
+        // Evict A by idling it out, then try to re-track it as migrated while
+        // the migrated quota is already spent.
+        subs.admit("C", 400_000);
+        subs.promote("A", 400_000);
+        assert!(subs.len() <= 3, "cap holds through promote, got {}", subs.len());
+        assert!(subs.migrated_len() <= 1, "migrated quota holds through promote");
     }
 
     /// Reserving must not change behaviour when nothing is reserved.

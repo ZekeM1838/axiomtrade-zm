@@ -878,13 +878,19 @@ async fn run(minutes: Option<u64>, signal_mode: bool) -> Result<(), Box<dyn std:
             } else if last_status.elapsed() >= STATUS_EVERY {
                 let secs = began.elapsed().as_secs().max(1);
                 let total = writer.total_written + writer.pending() as u64;
+                // The tier split is the number that says whether the reserve is
+                // sized right: it should settle near MIGRATED_SLOTS. Pinned at
+                // the cap means migrations are being turned away and the
+                // reserve (or MAX_PAIRS) is too small.
                 println!(
-                    "  {:>5}s  {:>7} frames  {:>5.1}/s  pairs {:>2}/{} active, {} joined, {} retired, {polled} price checks",
+                    "  {:>5}s  {:>7} frames  {:>5.1}/s  pairs {:>2}/{} active ({:>2} migrated/{}), {} joined, {} retired, {polled} price checks",
                     secs,
                     total,
                     total as f64 / secs as f64,
                     subs.len(),
                     MAX_PAIRS,
+                    subs.migrated_len(),
+                    MIGRATED_SLOTS,
                     subs.joined_total(),
                     subs.evicted_total()
                 );
