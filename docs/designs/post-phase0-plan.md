@@ -449,7 +449,7 @@ plainly rather than discovering it after a verdict has been read off an underpow
 Written by the manager session (trading-63). Every change either implements the rule as
 written or tightens it.
 
-**(a) The cutover moved to `1790111163776` (21:26 UTC), because capture was broken.** The run
+**(a) The cutover moved to `1790111163776` (21:06 UTC), because capture was broken.** The run
 from `1790105842879` filled all 40 migrated slots within ~45 minutes. After that it admitted
 zero target-venue migrations (per 15-min bin: 18/18, 18/18, 20/9, 19/0, 9/0, 9/0), because
 an idle timeout was the only exit and busy pools never idle. Its sample froze at 30 rows.

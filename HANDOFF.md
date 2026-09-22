@@ -136,7 +136,7 @@ The W3A sample is recording live. Until the manager records a verdict:
 The watcher waits for ≥100 clean migrations and ≥10 time windows per period, which is
 roughly 8 hours of continuous recording.
 
-**The sample was restarted at 2026-09-22 21:26 UTC (cutover 1790111163776).** The previous
+**The sample was restarted at 2026-09-22 21:06 UTC (cutover 1790111163776).** The previous
 run had stalled for good: the 40 migrated slots filled within about 45 minutes, and busy
 pools never went idle, so no further target-venue migrations were admitted. Its sample
 stuck at 30 rows and could never have reached the threshold. Fix (commit on
@@ -186,7 +186,7 @@ claiming a role.
   market-stats fields are renamed so their units and scope are honest.
   `get_trading_limits` refuses to run. **Still open (manager owns it):** the
   `get_portfolio_summary` request sends fabricated balances (TODOS.md).
-- **2026-09-22 21:26 UTC:** trading-63 found the W3A sample stuck at 30 rows (all
+- **2026-09-22 21:06 UTC:** trading-63 found the W3A sample stuck at 30 rows (all
   migrated slots full, zero target-venue captures after about 45 minutes). Fixed the slot
   pool (age limit, 50 of 70 slots, promote quota), 347 tests pass. Restarted the recorder
   and watcher from the new cutover 1790111163776. The verdict is due once the thresholds are

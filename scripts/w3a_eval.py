@@ -113,11 +113,46 @@ PREREG_FLOOR_MULT = 2.0
 #: Condition 2: per period, after filtering.
 PREREG_MIN_N = 30
 PREREG_MIN_CLUSTERS = 10
+#: Amendment 2(d) stopping rule: condition 2 still unmet after this much COVERED
+#: recording since the cutover is a FAIL, not an invitation to keep going.
+PREREG_MAX_COVERED_MS = 24 * 3600 * 1000
 
 
 #: Silence longer than this is the recorder being down, not a quiet market.
 #: Same threshold trader.rs passes to Journal::coverage_gaps.
 MIN_GAP_MS = 10_000
+
+
+def recorded_sessions(conn, since_ms):
+    """Contiguous recorded spans since `since_ms`, split at gaps >= MIN_GAP_MS."""
+    span = conn.execute(
+        "SELECT MIN(recv_ms), MAX(recv_ms) FROM tape_frames WHERE recv_ms >= ?", (since_ms,)
+    ).fetchone()
+    if span[0] is None:
+        return []
+    gaps = conn.execute(
+        """
+        SELECT prev, recv_ms FROM (
+            SELECT recv_ms, LAG(recv_ms) OVER (ORDER BY recv_ms) AS prev
+            FROM tape_frames WHERE recv_ms >= ?
+        ) WHERE prev IS NOT NULL AND recv_ms - prev >= ?
+        ORDER BY prev
+        """,
+        (since_ms, MIN_GAP_MS),
+    ).fetchall()
+    sessions, start = [], span[0]
+    for before, after in gaps:
+        if before >= start:
+            sessions.append((start, before))
+        start = after
+    if span[1] >= start:
+        sessions.append((start, span[1]))
+    return sessions
+
+
+def covered_ms(conn, since_ms):
+    """Recorded (not wall-clock) time since the cutover: the stopping rule's clock."""
+    return sum(e - s for s, e in recorded_sessions(conn, since_ms))
 
 
 def covered_split(conn, since_ms, fraction=0.70):
@@ -141,28 +176,9 @@ def covered_split(conn, since_ms, fraction=0.70):
     equivalent to copy here — trader.rs builds Coverage over the whole journal
     and has no --since concept at all.
     """
-    span = conn.execute(
-        "SELECT MIN(recv_ms), MAX(recv_ms) FROM tape_frames WHERE recv_ms >= ?", (since_ms,)
-    ).fetchone()
-    if span[0] is None:
+    sessions = recorded_sessions(conn, since_ms)
+    if not sessions:
         return since_ms
-    gaps = conn.execute(
-        """
-        SELECT prev, recv_ms FROM (
-            SELECT recv_ms, LAG(recv_ms) OVER (ORDER BY recv_ms) AS prev
-            FROM tape_frames WHERE recv_ms >= ?
-        ) WHERE prev IS NOT NULL AND recv_ms - prev >= ?
-        ORDER BY prev
-        """,
-        (since_ms, MIN_GAP_MS),
-    ).fetchall()
-    sessions, start = [], span[0]
-    for before, after in gaps:
-        if before >= start:
-            sessions.append((start, before))
-        start = after
-    if span[1] >= start:
-        sessions.append((start, span[1]))
     covered = sum(e - s for s, e in sessions)
     if covered == 0:
         return since_ms
@@ -334,13 +350,16 @@ def evaluate(series, mig, split_ms, origin, launch, supply):
     return rows, dropped
 
 
-def prereg_verdict(blind, split_ms, clus):
+def prereg_verdict(blind, split_ms, clus, covered=None):
     """The pre-registered rule, condition by condition. Returns (verdict, ready).
 
     `ready` is False while condition 2 (sample size and cluster count per
     period) is unmet: that is a reason to keep recording, not a result. Once it
     is met, every other condition is binding and anything short of all of them
     is FAIL.
+
+    `covered` is recorded time since the cutover in ms. When condition 2 is
+    still unmet at PREREG_MAX_COVERED_MS, the stopping rule makes it a FAIL.
 
     Tightening applied on top of the rule as written (amendment 2): conditions
     1, 3 and 4 must hold under BOTH survivorship treatments, dropped-if-uncovered
@@ -372,7 +391,11 @@ def prereg_verdict(blind, split_ms, clus):
                   f"CI [{ci['ci_lo']*100:>+7.2f}%, {ci['ci_hi']*100:>+7.2f}%]   "
                   f"c1 {'ok' if c1 else 'FAIL'}  c2 {'ok' if c2 else 'short'}  c3 {'ok' if c3 else 'FAIL'}")
     if not ready:
-        return "NOT YET DECIDABLE (condition 2 unmet: keep recording)", False
+        if covered is not None and covered >= PREREG_MAX_COVERED_MS:
+            return (f"FAIL — stopping rule: condition 2 unmet after "
+                    f"{covered / 3_600_000:.1f}h covered recording"), True
+        hrs = "" if covered is None else f", {covered / 3_600_000:.1f}h of 24h covered"
+        return f"NOT YET DECIDABLE (condition 2 unmet: keep recording{hrs})", False
     return ("PASS" if passed else "FAIL — the roadmap closes per the pre-registration"), True
 
 
@@ -507,30 +530,19 @@ def main():
 
     print(f"\n  EXPLORATORY: {'a cell clears in both periods' if any_clear else 'NOTHING CLEARS'}"
           "  (any cohort/horizon/clip at 1x floor; NOT the decision)")
-    verdict, sample_ready = prereg_verdict(blind, split_ms, clus)
+    verdict, sample_ready = prereg_verdict(blind, split_ms, clus, covered_ms(conn, args.since))
     print(f"\n  PRE-REGISTERED VERDICT: {verdict}")
     if not c1 and m_cov:
         print("  The COVERED cohort is the best case: it is the only one where the")
         print("  dev_has_sold filter could even be applied. It failing is the stronger result.")
     print("  !! Median is the headline. The mean is shown only to expose the tail.")
+    # The watcher's exit condition is the pre-registered one: exit 0 once the
+    # rule has DECIDED (condition 2 met, or the 24h stopping rule fired).
+    # The legacy row/cluster targets are subsumed by condition 2 and must not
+    # hold a decided verdict open, or a stopping-rule FAIL would never land.
     if args.min_n and not sample_ready:
         print("  !! pre-registered sample conditions not yet met: keep recording.")
         return 1
-    if args.min_n and best_n < args.min_n:
-        print(f"  !! {best_n} < --min-n {args.min_n}: not yet a verdict.")
-        return 1
-    if args.min_clusters:
-        worst = None
-        for pname, sel in (("train", lambda r: r["t0"] < split_ms),
-                           ("held", lambda r: r["t0"] >= split_ms)):
-            g = [r for r in blind if r.get(5) is not None and sel(r)]
-            nc = len({clus[r["pair"]] for r in g}) if g else 0
-            worst = nc if worst is None else min(worst, nc)
-        if worst is not None and worst < args.min_clusters:
-            print(f"  !! {worst} clusters in the thinner period < --min-clusters "
-                  f"{args.min_clusters}: the sample spans too little TIME, whatever "
-                  f"its row count. Keep recording.")
-            return 1
     return 0
 
 

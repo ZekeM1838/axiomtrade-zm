@@ -206,49 +206,40 @@ class PreregVerdictTests(unittest.TestCase):
         # list to prereg_verdict.
         source = MODULE_PATH.read_text()
         self.assertIn("blind = [r for r in rows if r[\"cohort\"] == \"blind <1s\"]", source)
-        self.assertIn("prereg_verdict(blind, split_ms, clus)", source)
+        self.assertIn("prereg_verdict(blind, split_ms, clus, covered_ms(conn, args.since))", source)
         self.assertNotRegex(
             source, r"prereg_verdict\(\s*(rows|covered)\s*,",
             "main() must never call prereg_verdict with anything but the blind cohort",
         )
 
-    def test_FINDING_no_24h_stopping_rule_is_implemented(self):
-        """Not a required-behavior test -- a documented disagreement between
-        the code and docs/designs/post-phase0-plan.md, AMENDMENT 2(d):
-
-            "Stopping rule: if condition 2 is still unmet after 24 hours of
-            covered recording since the cutover, the verdict is FAIL."
-
-        prereg_verdict() has no parameter carrying elapsed time or the
-        cutover instant, and nothing in main() checks wall-clock time
-        against the cutover either (grepped for "24", "hour", "elapsed" and
-        "since_ms" across the whole module: since_ms is only ever a data
-        filter, never compared against a clock). So however long condition
-        2 stays unmet, this code can only ever report "NOT YET DECIDABLE:
-        keep recording" -- never the pre-registered automatic FAIL at the
-        24-hour mark. This test asserts the absence structurally (the
-        function cannot possibly apply a rule it has no inputs for) rather
-        than by trying to fake wall-clock time.
-
-        Practical effect right now: if the live sample never reaches n>=30
-        / n_clusters>=10 in both periods under both treatments, the roadmap
-        stays "NOT YET DECIDABLE" indefinitely unless a human separately
-        tracks elapsed-since-cutover and applies the 24-hour rule by hand.
+    def test_stopping_rule_fails_an_undecidable_sample_at_24h_covered(self):
+        """AMENDMENT 2(d): condition 2 still unmet after 24 hours of covered
+        recording is a FAIL. (Found missing by this suite's first version.)
         """
-        import inspect
+        train_rows, train_clus = make_period("tr", self.TRAIN_T0, 0.15, n=29)
+        held_rows, held_clus = make_period("ho", self.HELD_T0, 0.20)
+        blind = train_rows + held_rows
+        clus = {**train_clus, **held_clus}
+        day = w3a.PREREG_MAX_COVERED_MS
+        self.assertEqual(day, 24 * 3600 * 1000)
 
-        sig = inspect.signature(w3a.prereg_verdict)
-        self.assertEqual(
-            list(sig.parameters), ["blind", "split_ms", "clus"],
-            "prereg_verdict gained a parameter -- re-check whether it now "
-            "carries elapsed/cutover time before treating this finding as stale",
-        )
-        source = MODULE_PATH.read_text()
-        self.assertNotRegex(
-            source.lower(), r"24\s*h|24\s*\*?\s*60\s*\*?\s*60|stopping rule",
-            "a 24-hour stopping-rule check appears to exist now -- re-verify "
-            "this finding against AMENDMENT 2(d) before treating it as stale",
-        )
+        verdict, ready = w3a.prereg_verdict(blind, self.SPLIT_MS, clus, day - 1)
+        self.assertFalse(ready)
+        self.assertTrue(verdict.startswith("NOT YET DECIDABLE"), verdict)
+
+        verdict, ready = w3a.prereg_verdict(blind, self.SPLIT_MS, clus, day)
+        self.assertTrue(ready)
+        self.assertTrue(verdict.startswith("FAIL"), verdict)
+        self.assertIn("stopping rule", verdict)
+
+    def test_stopping_rule_never_overrides_a_decidable_sample(self):
+        """Past 24h, a sample that meets condition 2 is judged on the data."""
+        train_rows, train_clus = make_period("tr", self.TRAIN_T0, 0.15)
+        held_rows, held_clus = make_period("ho", self.HELD_T0, 0.20)
+        clus = {**train_clus, **held_clus}
+        verdict, ready = w3a.prereg_verdict(
+            train_rows + held_rows, self.SPLIT_MS, clus, 2 * w3a.PREREG_MAX_COVERED_MS)
+        self.assertEqual((ready, verdict), (True, "PASS"))
 
 
 class ClusterBootstrapMedianCiTests(unittest.TestCase):
@@ -472,6 +463,26 @@ class MainExitCodeTests(unittest.TestCase):
                     with contextlib.redirect_stdout(io.StringIO()):
                         rc = w3a.main()
             self.assertEqual(rc, 0)
+        finally:
+            os.unlink(path)
+
+    def test_exit_0_when_the_stopping_rule_fires(self):
+        """A stopping-rule FAIL is a decided verdict, so the watcher must stop.
+        The dataset is short on condition 2 under the real thresholds; only the
+        24h limit is patched down, to less than the tape's covered time.
+        """
+        fd, path = tempfile.mkstemp(suffix=".sqlite")
+        os.close(fd)
+        try:
+            self._build_journal(path)
+            out = io.StringIO()
+            with mock.patch.object(sys, "argv", ["w3a_eval.py", "--journal", path, "--min-n", "100",
+                                                 "--min-clusters", "10"]):
+                with mock.patch.object(w3a, "PREREG_MAX_COVERED_MS", 1):
+                    with contextlib.redirect_stdout(out):
+                        rc = w3a.main()
+            self.assertEqual(rc, 0)
+            self.assertIn("stopping rule", out.getvalue())
         finally:
             os.unlink(path)
 
