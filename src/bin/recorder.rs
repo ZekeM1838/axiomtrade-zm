@@ -47,7 +47,7 @@ const STATUS_EVERY: Duration = Duration::from_secs(15);
 const STALE_AFTER: Duration = Duration::from_secs(120);
 /// Pairs followed at once. Recording is far cheaper than gating, so this is
 /// generous; quiet pairs give their slots up (see `PAIR_IDLE`).
-const MAX_PAIRS: usize = 60;
+const MAX_PAIRS: usize = 70;
 /// A pair with no frames for this long gives its slot to the next launch.
 /// The first tape's pairs went quiet after ~3.5 minutes on average.
 const PAIR_IDLE: Duration = Duration::from_secs(180);
@@ -63,11 +63,21 @@ const PAIR_IDLE: Duration = Duration::from_secs(180);
 /// W3A needs migrated pairs instead. Newborns keep 20 slots because a
 /// migration's own curve-phase history (where `dev_has_sold` is computed)
 /// comes from having followed the `from` pair before it graduated.
-const MIGRATED_SLOTS: usize = 40;
+///
+/// Resized 2026-09-22 from 40 (of 60) to 50 (of 70). The live post-cutover run
+/// measured target-venue migrations at ~1.3 a minute, not 1.11; held for
+/// `MIGRATED_MAX_AGE` that is ~46 slots, so 40 turned ~15% away even with an
+/// age limit. Newborns keep their 20.
+const MIGRATED_SLOTS: usize = 50;
 /// Idle timeout for a migrated pair. Must exceed the longest horizon under
 /// test: Pump AMM migrations printed for 24.4 minutes on average and Raydium
 /// CPMM for 40.1, and a 30 minute swing needs 30 minutes of prints after entry.
 const MIGRATED_IDLE: Duration = Duration::from_secs(35 * 60);
+/// Hard lifetime of a migrated slot. Without it the idle timeout was the only
+/// exit, busy pools never idled, and the 2026-09-22 run captured zero
+/// target-venue migrations after its first ~45 minutes. A released pair stays
+/// joined on the socket, so its prints keep recording past this.
+const MIGRATED_MAX_AGE: Duration = Duration::from_secs(35 * 60);
 /// Venues a migration is worth protecting a slot for.
 ///
 /// Meteora AMM V2 is 72% of migrations and is deliberately absent: its reserve
@@ -436,7 +446,8 @@ async fn run(minutes: Option<u64>, signal_mode: bool) -> Result<(), Box<dyn std:
 
     let mut writer = TapeWriter::new(journal, FLUSH_AT);
     let mut subs = PairSubscriptions::new(MAX_PAIRS, PAIR_IDLE.as_millis() as i64)
-        .with_migrated(MIGRATED_SLOTS, MIGRATED_IDLE.as_millis() as i64);
+        .with_migrated(MIGRATED_SLOTS, MIGRATED_IDLE.as_millis() as i64)
+        .with_migrated_max_age(MIGRATED_MAX_AGE.as_millis() as i64);
     // `new_pairs` and `migrations` announce the same destination in the same
     // instant (measured delta: 0.0 s) and their order is not guaranteed, so
     // both halves are remembered and whichever lands second does the work.

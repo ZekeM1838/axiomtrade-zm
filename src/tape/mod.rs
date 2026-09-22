@@ -300,6 +300,9 @@ pub enum Tier {
 #[derive(Debug, Clone, Copy)]
 struct Slot {
     last: i64,
+    /// When the slot was taken (or upgraded to [`Tier::Migrated`]). The
+    /// migrated age limit counts from here, not from the last frame.
+    since: i64,
     tier: Tier,
 }
 
@@ -313,6 +316,9 @@ pub struct PairSubscriptions {
     reserved: usize,
     idle_ms: i64,
     migrated_idle_ms: i64,
+    /// Hard lifetime of a migrated slot, however busy the pair is. `None`
+    /// keeps the idle timeout as the only exit.
+    migrated_max_age_ms: Option<i64>,
     evicted: u64,
 }
 
@@ -325,6 +331,7 @@ impl PairSubscriptions {
             reserved: 0,
             idle_ms,
             migrated_idle_ms: idle_ms,
+            migrated_max_age_ms: None,
             evicted: 0,
         }
     }
@@ -337,11 +344,31 @@ impl PairSubscriptions {
         self
     }
 
-    /// Drop pairs past their tier's idle timeout.
+    /// Release a migrated slot once it has been held for `max_age_ms`, even if
+    /// the pair is still trading.
+    ///
+    /// An idle timeout alone is not an exit for a live AMM pool: the 2026-09-22
+    /// run filled all 40 migrated slots within ~45 minutes and then captured
+    /// ZERO further target-venue migrations, because busy pools never went
+    /// quiet for 35 minutes. Releasing the slot loses nothing already joined:
+    /// an evicted pair stays subscribed on the socket and its frames are still
+    /// recorded (see the eviction note above). What the slot buys is admission
+    /// of the NEXT migration, and that is what an age limit restores.
+    pub fn with_migrated_max_age(mut self, max_age_ms: i64) -> Self {
+        self.migrated_max_age_ms = Some(max_age_ms);
+        self
+    }
+
+    /// Drop pairs past their tier's idle timeout, and migrated pairs past
+    /// their age limit.
     fn sweep(&mut self, now_ms: i64) {
         let (normal, migrated) = (self.idle_ms, self.migrated_idle_ms);
+        let max_age = self.migrated_max_age_ms;
         let before = self.active.len();
         self.active.retain(|_, s| {
+            if s.tier == Tier::Migrated && max_age.is_some_and(|a| now_ms - s.since > a) {
+                return false;
+            }
             let ttl = if s.tier == Tier::Migrated { migrated } else { normal };
             now_ms - s.last <= ttl
         });
@@ -415,7 +442,7 @@ impl PairSubscriptions {
                 return Vec::new();
             }
         }
-        self.active.insert(pair.to_string(), Slot { last: now_ms, tier });
+        self.active.insert(pair.to_string(), Slot { last: now_ms, since: now_ms, tier });
         self.joined.insert(pair.to_string());
         pair_rooms(pair)
     }
@@ -427,9 +454,19 @@ impl PairSubscriptions {
     /// the same instant (measured delta: 0.0 s) and their arrival order is not
     /// guaranteed. Whichever lands first, the pair ends up protected.
     pub fn promote(&mut self, pair: &str, now_ms: i64) -> Vec<String> {
-        if let Some(s) = self.active.get_mut(pair) {
-            s.tier = Tier::Migrated;
-            s.last = (s.last).max(now_ms);
+        if let Some(tier) = self.active.get(pair).map(|s| s.tier) {
+            // Upgrading in place must respect the migrated quota too; skipping
+            // it let the tier run to 41 of 40. Over quota, the pair keeps its
+            // newborn slot and is still recorded, just without protection.
+            let quota = if self.reserved == 0 { self.cap } else { self.reserved };
+            if tier == Tier::Normal && self.count(Tier::Migrated) < quota {
+                let s = self.active.get_mut(pair).expect("checked above");
+                s.tier = Tier::Migrated;
+                s.since = now_ms;
+            }
+            if let Some(s) = self.active.get_mut(pair) {
+                s.last = s.last.max(now_ms);
+            }
             return Vec::new();
         }
         if self.joined.contains(pair) {
@@ -443,7 +480,10 @@ impl PairSubscriptions {
             let within_quota = self.count(Tier::Migrated) < quota;
             let has_slot = self.active.len() < self.cap || self.evict_stalest_normal();
             if within_quota && has_slot {
-                self.active.insert(pair.to_string(), Slot { last: now_ms, tier: Tier::Migrated });
+                self.active.insert(
+                    pair.to_string(),
+                    Slot { last: now_ms, since: now_ms, tier: Tier::Migrated },
+                );
             }
             return Vec::new();
         }
@@ -760,6 +800,49 @@ mod tests {
         subs.promote("A", 400_000);
         assert!(subs.len() <= 3, "cap holds through promote, got {}", subs.len());
         assert!(subs.migrated_len() <= 1, "migrated quota holds through promote");
+    }
+
+    /// REGRESSION (2026-09-22 live run). A busy migrated pool never idles out,
+    /// so with an idle timeout as the only exit the reserve fills once and
+    /// stays full. The age limit must free the slot while frames keep coming.
+    #[test]
+    fn a_busy_migrated_pair_still_releases_its_slot_at_the_age_limit() {
+        let mut subs = PairSubscriptions::new(3, 180_000)
+            .with_migrated(1, MIG_IDLE)
+            .with_migrated_max_age(35 * 60_000);
+        subs.admit_migrated("BUSY", 0);
+        // Trades every minute: never idle.
+        for m in 1..=34 {
+            subs.touch("BUSY", m * 60_000);
+        }
+        assert!(subs.admit_migrated("NEXT", 34 * 60_000).is_empty(), "reserve still held at 34 min");
+        subs.touch("BUSY", 36 * 60_000);
+        assert_eq!(subs.admit_migrated("NEXT", 36 * 60_000).len(), 4, "freed at the age limit despite activity");
+        assert_eq!(subs.migrated_len(), 1);
+        assert!(!subs.active_pairs().contains(&"BUSY".to_string()));
+    }
+
+    /// Without an age limit the idle timeout stays the only exit, as before.
+    #[test]
+    fn without_an_age_limit_a_busy_migrated_pair_keeps_its_slot() {
+        let mut subs = PairSubscriptions::new(3, 180_000).with_migrated(1, MIG_IDLE);
+        subs.admit_migrated("BUSY", 0);
+        for m in 1..=60 {
+            subs.touch("BUSY", m * 60_000);
+        }
+        assert!(subs.admit_migrated("NEXT", 60 * 60_000).is_empty());
+    }
+
+    /// REGRESSION (2026-09-22 live run showed 41 migrated of 40). Upgrading a
+    /// pair that already holds a newborn slot skipped the quota check.
+    #[test]
+    fn promoting_in_place_cannot_exceed_the_migrated_quota() {
+        let mut subs = PairSubscriptions::new(4, 180_000).with_migrated(1, MIG_IDLE);
+        subs.admit_migrated("M", 0);
+        subs.admit("N", 0);
+        subs.promote("N", 10);
+        assert_eq!(subs.migrated_len(), 1, "quota of 1 holds through an in-place upgrade");
+        assert!(subs.active_pairs().contains(&"N".to_string()), "it keeps its newborn slot");
     }
 
     /// Reserving must not change behaviour when nothing is reserved.
