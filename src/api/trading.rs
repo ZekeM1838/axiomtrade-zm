@@ -400,27 +400,7 @@ impl TradingClient {
     /// * Result<(), TradingError> - Ok if valid, error otherwise.
     ///
     fn validate_token_mint(&self, mint: &str) -> Result<(), TradingError> {
-        if mint.is_empty() {
-            return Err(TradingError::InvalidTokenMint(
-                "Token mint cannot be empty".to_string(),
-            ));
-        }
-
-        if mint.len() < 32 || mint.len() > 44 {
-            return Err(TradingError::InvalidTokenMint(format!(
-                "Invalid mint address length: {}",
-                mint
-            )));
-        }
-
-        if !mint.chars().all(|c| c.is_ascii_alphanumeric()) {
-            return Err(TradingError::InvalidTokenMint(format!(
-                "Invalid characters in mint address: {}",
-                mint
-            )));
-        }
-
-        Ok(())
+        crate::utils::validation::validate_token_mint(mint).map_err(TradingError::InvalidTokenMint)
     }
 
     ///
