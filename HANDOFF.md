@@ -9,6 +9,41 @@ is made or a task finishes.
 
 ---
 
+## ⏸ PAUSED — 2026-09-22 22:25 UTC (the user halted the operation)
+
+Nothing is running: the recorder, watcher and caffeinate are all stopped cleanly.
+trading-37 is idle with no uncommitted work. **The W3A sample is intact and resumable
+under the same cutover**, because the capture configuration hasn't changed. The evaluator
+counts only RECORDED time, so the pause gap counts toward neither the train/held split
+nor the 24h stopping rule.
+
+**State at pause:**
+- 54 clean rows, 30 of them blind <1s; 1.3h of the 24h covered.
+- Condition 2 is far from met: the held-out period has 2 clusters.
+- Verdict: NOT YET DECIDABLE.
+- Interim medians were seen at pause; they're no verdict, and nothing may be decided from
+  them. The rule is fixed in code and doesn't change.
+
+**To resume (manager does this):**
+1. Check the bot Chrome window is up, since auth comes from it:
+   `curl -s http://127.0.0.1:9333/json/version`
+2. Confirm the recorder binary still matches capture config 08dfaba. If any
+   `src/bin/recorder.rs` or `src/tape/` capture change has landed since, a NEW cutover is
+   required instead (see section 3).
+3. Start everything from `axiomtrade-rs/`:
+   ```
+   nohup ./target/release/recorder >> data/recorder.log 2>&1 &
+   nohup caffeinate -is -w <recorder pid> >/dev/null 2>&1 &
+   nohup bash ./scripts/w3a_watch.sh $(cat data/w3a_cutover.txt) 100 10 900 >/dev/null 2>&1 &
+   ```
+4. Check after about 15 min: the status line shows migrated slots turning over, and
+   `data/w3a_watch.log` shows the clean sample growing.
+5. About 7 more covered hours are needed. The watcher exits 0 when the rule decides, and
+   `data/w3a_result.txt` then holds the verdict. Apply section 4's "after the verdict"
+   branch.
+
+---
+
 ## 1. Roles: one manager, one or more employees
 
 Only **one** session is manager at a time. Every other session is an employee.
@@ -166,8 +201,8 @@ clean sample growing roughly every 15 minutes.
 
 | Session | Role | Current assignment |
 |---|---|---|
-| trading-63 | **Manager** | Owns the W3A verdict and W4A follow-up; reviews employee branches |
-| trading-37 | Employee | Standing by. Last assignment (the pre-existing defects) was merged into `phase0-strategy-layer` at 2863eab. |
+| trading-63 | **Manager** (paused) | Owns the W3A verdict and W4A follow-up; reviews employee branches |
+| trading-37 | Employee | PAUSED (idle, nothing uncommitted). Last assignment (the pre-existing defects) was merged into `phase0-strategy-layer` at 2863eab. |
 | (W4A agent, formerly "trading-c0"?) | Employee | Can't be reached by message; the user relays for it. Told: record W4A as failed, no scaffold, respect the recorder freeze. |
 
 When a session ends, mark its row "ended". The next session reads this table before
@@ -180,6 +215,9 @@ claiming a role.
 - **2026-09-22:** the previous manager (the W4A agent, possibly "trading-c0") stopped
   without a handoff. trading-63 rebuilt context from git log, TODOS.md, data/w3a_result.txt
   and the running processes, then took the manager role, reporting duty included.
+- **2026-09-22 22:25 UTC:** the user halted the operation. The manager stopped the
+  watcher and the recorder (SIGINT, clean flush), paused trading-37, and wrote the resume
+  steps at the top of this file.
 - **2026-09-22 ~22:00 UTC:** the recorder fix is verified live. Migrated slots peaked at
   50/50 once (3 of 16 lost in one bin), then settled at 41–44. Past the 45-min mark where
   the old run died, 13 of 13 target migrations were captured. The clean sample reached 34
