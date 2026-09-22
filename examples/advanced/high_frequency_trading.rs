@@ -606,7 +606,15 @@ impl ExecutionEngine {
     }
     
     async fn execute_order(&self, _client: &EnhancedClient, signal: &HftSignal) -> Result<ExecutionResult> {
-        // Ultra-fast order execution
+        // Simulated fill: no order is actually placed, so this echoes back
+        // the signal's own requested size and price rather than inventing
+        // one. `realized_pnl` is 0.0 because a fill has no realized P&L
+        // until the resulting position is later closed.
+        let fill_quantity = match &signal.action {
+            HftAction::Buy { quantity, .. } => *quantity,
+            HftAction::Sell { quantity, .. } => *quantity,
+            HftAction::MakeMarket { bid_size, ask_size, .. } => bid_size.min(*ask_size),
+        };
         Ok(ExecutionResult {
             signal_id: signal.symbol.clone(),
             executed: true,
@@ -615,8 +623,8 @@ impl ExecutionEngine {
                 HftAction::Sell { price, .. } => *price,
                 HftAction::MakeMarket { bid_price, .. } => *bid_price,
             },
-            fill_quantity: 50.0,
-            realized_pnl: 0.25,
+            fill_quantity,
+            realized_pnl: 0.0,
             execution_latency: Duration::from_micros(2500), // 2.5ms
         })
     }

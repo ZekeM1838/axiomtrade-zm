@@ -111,6 +111,11 @@ async fn main() -> Result<()> {
     let mut last_performance_check = Instant::now();
     let mut trade_count = 0;
     let mut total_pnl = 0.0;
+    let mut winning_trades = 0;
+    let mut risk_rejected_trades = 0;
+    let mut stop_losses_triggered = 0;
+    let mut take_profits_triggered = 0;
+    let mut max_single_trade_loss: f64 = 0.0;
     
     // Simulate trading for 5 minutes (in production this would run continuously)
     let trading_duration = Duration::from_secs(300);
@@ -130,6 +135,7 @@ async fn main() -> Result<()> {
         for signal in signals {
             // Step 4d: Risk management check
             if !risk_monitor.validate_trade(&signal) {
+                risk_rejected_trades += 1;
                 println!("🚫 Trade rejected by risk management: {} {}", signal.action, signal.symbol);
                 continue;
             }
@@ -142,8 +148,12 @@ async fn main() -> Result<()> {
                 Ok(trade_result) => {
                     trade_count += 1;
                     total_pnl += trade_result.realized_pnl;
-                    
-                    println!("✅ Trade executed: {} {:.4} {} at ${:.6}", 
+                    if trade_result.realized_pnl > 0.0 {
+                        winning_trades += 1;
+                    }
+                    max_single_trade_loss = max_single_trade_loss.min(trade_result.realized_pnl);
+
+                    println!("✅ Trade executed: {} {:.4} {} at ${:.6}",
                         signal.action,
                         position_size,
                         signal.symbol,
@@ -167,14 +177,16 @@ async fn main() -> Result<()> {
         for update in position_updates {
             match update.action {
                 PositionAction::StopLoss => {
-                    println!("🛑 Stop loss triggered for {}: -{:.2}%", 
-                        update.symbol, 
+                    stop_losses_triggered += 1;
+                    println!("🛑 Stop loss triggered for {}: -{:.2}%",
+                        update.symbol,
                         update.loss_percentage
                     );
                 }
                 PositionAction::TakeProfit => {
-                    println!("🎯 Take profit triggered for {}: +{:.2}%", 
-                        update.symbol, 
+                    take_profits_triggered += 1;
+                    println!("🎯 Take profit triggered for {}: +{:.2}%",
+                        update.symbol,
                         update.profit_percentage
                     );
                 }
@@ -189,8 +201,8 @@ async fn main() -> Result<()> {
         
         // Step 4h: Performance monitoring
         if last_performance_check.elapsed() >= Duration::from_secs(60) {
-            let performance = calculate_bot_performance(&position_manager, bot_start_time.elapsed());
-            print_performance_update(&performance, trade_count, total_pnl);
+            let performance = calculate_bot_performance(&position_manager, trade_count, total_pnl, winning_trades);
+            print_performance_update(&performance);
             last_performance_check = Instant::now();
         }
         
@@ -214,9 +226,15 @@ async fn main() -> Result<()> {
 
     // Generate final performance report
     let final_performance = generate_final_performance_report(
-        &position_manager, 
-        &risk_monitor, 
-        bot_start_time.elapsed()
+        &position_manager,
+        &risk_monitor,
+        trade_count,
+        total_pnl,
+        winning_trades,
+        risk_rejected_trades,
+        stop_losses_triggered,
+        take_profits_triggered,
+        max_single_trade_loss,
     ).await?;
 
     println!("\n{}", "=".repeat(60));
@@ -229,9 +247,15 @@ async fn main() -> Result<()> {
         final_performance.success_rate * 100.0
     );
     println!("Total P&L: ${:.2}", final_performance.total_pnl);
-    println!("Max drawdown: {:.2}%", final_performance.max_drawdown);
-    println!("Sharpe ratio: {:.2}", final_performance.sharpe_ratio);
-    println!("Average trade duration: {:.1} minutes", final_performance.avg_trade_duration_minutes);
+    println!("Max drawdown: {}", final_performance.max_drawdown
+        .map(|v| format!("{:.2}%", v))
+        .unwrap_or_else(|| "not tracked in this example".to_string()));
+    println!("Sharpe ratio: {}", final_performance.sharpe_ratio
+        .map(|v| format!("{:.2}", v))
+        .unwrap_or_else(|| "not tracked in this example".to_string()));
+    println!("Average trade duration: {}", final_performance.avg_trade_duration_minutes
+        .map(|v| format!("{:.1} minutes", v))
+        .unwrap_or_else(|| "not tracked in this example".to_string()));
 
     println!("\nStrategy performance breakdown:");
     for strategy_perf in &final_performance.strategy_performance {
@@ -551,43 +575,82 @@ async fn execute_trade(
     })
 }
 
-fn calculate_bot_performance(_position_manager: &PositionManager, _runtime: Duration) -> BotPerformance {
+/// Derives performance from data this example actually produced during the
+/// run — the accumulated trade count/P&L the caller already tracks, and the
+/// (currently always empty, since `PositionManager::update_position` is a
+/// no-op stub) open positions — instead of returning invented figures.
+fn calculate_bot_performance(
+    position_manager: &PositionManager,
+    trade_count: i32,
+    total_pnl: f64,
+    winning_trades: i32,
+) -> BotPerformance {
+    let unrealized_pnl: f64 = position_manager
+        .get_open_positions()
+        .iter()
+        .map(|p| p.unrealized_pnl)
+        .sum();
+    let win_rate = if trade_count > 0 {
+        winning_trades as f64 / trade_count as f64
+    } else {
+        0.0
+    };
     BotPerformance {
-        total_pnl: 25.50,
-        unrealized_pnl: 10.25,
-        win_rate: 0.65,
-        total_trades: 15,
+        total_pnl,
+        unrealized_pnl,
+        win_rate,
+        total_trades: trade_count.max(0) as u32,
     }
 }
 
-fn print_performance_update(performance: &BotPerformance, trade_count: i32, total_pnl: f64) {
+fn print_performance_update(performance: &BotPerformance) {
     println!("\n📊 Performance Update:");
-    println!("  Trades: {} | P&L: ${:.2} | Win Rate: {:.1}%", 
-        trade_count, 
-        total_pnl, 
+    println!("  Trades: {} | P&L: ${:.2} | Win Rate: {:.1}%",
+        performance.total_trades,
+        performance.total_pnl,
         performance.win_rate * 100.0
     );
 }
 
+/// As with `calculate_bot_performance`, this reports what the run actually
+/// measured. Some fields (drawdown, Sharpe ratio, trade duration) need an
+/// equity curve or entry/exit timestamps this example never records; rather
+/// than invent plausible-looking numbers for those, they are `None`.
 async fn generate_final_performance_report(
     _position_manager: &PositionManager,
-    _risk_monitor: &RiskMonitor,
-    _runtime: Duration,
+    risk_monitor: &RiskMonitor,
+    trade_count: i32,
+    total_pnl: f64,
+    winning_trades: i32,
+    risk_rejected_trades: i32,
+    stop_losses_triggered: i32,
+    take_profits_triggered: i32,
+    max_single_trade_loss: f64,
 ) -> Result<FinalPerformanceReport> {
+    let total_trades = trade_count.max(0) as u32;
+    let successful_trades = winning_trades.max(0) as u32;
+    let success_rate = if total_trades > 0 {
+        successful_trades as f64 / total_trades as f64
+    } else {
+        0.0
+    };
+    // Never populated: no strategy/token attribution is recorded per trade.
+    // An empty vec here is honest; StrategyPerformance/TokenPerformance data
+    // would require tracking that this example does not implement.
     Ok(FinalPerformanceReport {
-        total_trades: 25,
-        successful_trades: 18,
-        success_rate: 0.72,
-        total_pnl: 156.75,
-        max_drawdown: 3.2,
-        sharpe_ratio: 1.45,
-        avg_trade_duration_minutes: 45.0,
+        total_trades,
+        successful_trades,
+        success_rate,
+        total_pnl,
+        max_drawdown: None,
+        sharpe_ratio: None,
+        avg_trade_duration_minutes: None,
         strategy_performance: vec![],
-        risk_rejected_trades: 3,
-        stop_losses_triggered: 2,
-        take_profits_triggered: 8,
-        max_single_trade_loss: 25.0,
-        daily_loss_limit_breached: false,
+        risk_rejected_trades: risk_rejected_trades.max(0) as u32,
+        stop_losses_triggered: stop_losses_triggered.max(0) as u32,
+        take_profits_triggered: take_profits_triggered.max(0) as u32,
+        max_single_trade_loss,
+        daily_loss_limit_breached: total_pnl < -risk_monitor.config.daily_loss_limit,
         token_performance: vec![],
     })
 }
@@ -604,9 +667,9 @@ struct FinalPerformanceReport {
     successful_trades: u32,
     success_rate: f64,
     total_pnl: f64,
-    max_drawdown: f64,
-    sharpe_ratio: f64,
-    avg_trade_duration_minutes: f64,
+    max_drawdown: Option<f64>,
+    sharpe_ratio: Option<f64>,
+    avg_trade_duration_minutes: Option<f64>,
     strategy_performance: Vec<StrategyPerformance>,
     risk_rejected_trades: u32,
     stop_losses_triggered: u32,
