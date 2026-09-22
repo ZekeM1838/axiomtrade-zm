@@ -444,6 +444,42 @@ plainly rather than discovering it after a verdict has been read off an underpow
 
 **Anything else is a FAIL and the roadmap closes terminally.**
 
+#### AMENDMENT 2, 2026-09-22 ~22:30 UTC, before any row of the new sample was evaluated
+
+Written by the manager session (trading-63). Every change either implements the rule as
+written or tightens it.
+
+**(a) The cutover moved to `1790111163776` (21:26 UTC), because capture was broken.** The run
+from `1790105842879` filled all 40 migrated slots within ~45 minutes. After that it admitted
+zero target-venue migrations (per 15-min bin: 18/18, 18/18, 20/9, 19/0, 9/0, 9/0), because
+an idle timeout was the only exit and busy pools never idle. Its sample froze at 30 rows.
+Commit 08dfaba adds a 35-minute age limit and resizes the reserve to 50 of 70. The 30
+old rows are **discarded, not merged**: tape from two capture configurations must not mix.
+Disclosure: while wiring (b) in, the evaluator was dry-run on that abandoned tape. It showed
+blind <1s at 5 min with train +5.8% (n=15) and held −66.8% (n=5), undecidable on
+condition 2. That tape plays no part in the decision.
+
+**(b) The verdict is computed, not read off a table.** `prereg_verdict()` in
+`scripts/w3a_eval.py` implements the rule literally:
+- blind <1s cohort only, 5-minute horizon only;
+- condition 1 at the 1.0 SOL clip this rule's own worked example uses, so median > 7.0%;
+- condition 3 means the CI's lower bound is > 0, in **each** period;
+- condition 4 follows from condition 1 holding in both periods.
+
+The old `VERDICT` line (any cohort, horizon or clip at 1x the floor) is relabelled
+EXPLORATORY and decides nothing.
+
+**(c) Tightening: survivorship.** Conditions 1–4 must hold under **both** survivorship
+treatments: uncovered horizons dropped (as committed), **and** uncovered pairs scored at
+their last print. Dropping conditions on the pair still trading, which flatters the result.
+
+**(d) The collection target is condition 2 itself.** The watcher keeps recording until
+n ≥ 30 **and** ≥ 10 clusters hold in both periods under both treatments, not until 100 rows
+in total. At the ~50% blind share and 30% held-out split, 100 total rows would have left
+the held-out period near n=15. Sample size would then have failed the test for a
+collection reason, not for anything the data showed. **Stopping rule:** if condition 2
+is still unmet after 24 hours of covered recording since the cutover, the verdict is FAIL.
+
 **Explicitly not evidence:** the mean at any horizon; the 200+ SOL depth band (it is the
 same population re-described, not corroboration); a result that only appears after a
 filter is loosened; and any cell whose n is reached by merging the two periods.

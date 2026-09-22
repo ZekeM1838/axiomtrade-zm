@@ -100,6 +100,21 @@ CLUSTER_WINDOW_MS = 15 * 60_000
 ROUND_TRIP = {0.25: 0.084, 1.0: 0.035, 5.0: 0.023}
 
 
+# --- The pre-registered decision rule (docs/designs/post-phase0-plan.md). ---
+# Implemented literally here so the verdict is computed, not read off a table.
+
+#: Population and horizon the rule names. Nothing else can pass.
+PREREG_COHORT = "blind <1s"
+PREREG_HORIZON = 5
+#: Condition 1: median must clear TWICE the fees-only floor, at the 1.0 SOL clip
+#: the rule's own worked example uses (2 x 3.5% = 7.0%), in BOTH periods.
+PREREG_CLIP = 1.0
+PREREG_FLOOR_MULT = 2.0
+#: Condition 2: per period, after filtering.
+PREREG_MIN_N = 30
+PREREG_MIN_CLUSTERS = 10
+
+
 #: Silence longer than this is the recorder being down, not a quiet market.
 #: Same threshold trader.rs passes to Journal::coverage_gaps.
 MIN_GAP_MS = 10_000
@@ -311,8 +326,54 @@ def evaluate(series, mig, split_ms, origin, launch, supply):
             j = bisect.bisect_right(times, entry_ms + h * 60_000) - 1
             covered = j > i and times[j] >= entry_ms + h * 60_000 * MIN_COVERAGE
             rec[h] = pts[j][1] / entry_px - 1.0 if covered else None
+            # Survivorship-removed variant: a pair that stopped printing is
+            # scored at its last print instead of dropped. Dropping conditions
+            # on the pair still trading, which flatters returns.
+            rec[f"{h}_lp"] = pts[max(j, i)][1] / entry_px - 1.0
         rows.append(rec)
     return rows, dropped
+
+
+def prereg_verdict(blind, split_ms, clus):
+    """The pre-registered rule, condition by condition. Returns (verdict, ready).
+
+    `ready` is False while condition 2 (sample size and cluster count per
+    period) is unmet: that is a reason to keep recording, not a result. Once it
+    is met, every other condition is binding and anything short of all of them
+    is FAIL.
+
+    Tightening applied on top of the rule as written (amendment 2): conditions
+    1, 3 and 4 must hold under BOTH survivorship treatments, dropped-if-uncovered
+    and scored-at-last-print.
+    """
+    floor = PREREG_FLOOR_MULT * ROUND_TRIP[PREREG_CLIP]
+    h = PREREG_HORIZON
+    print(f"\n  === PRE-REGISTERED RULE: {PREREG_COHORT}, {h} min, median > "
+          f"{floor*100:.1f}% ({PREREG_FLOOR_MULT:g}x fees-only @ {PREREG_CLIP} SOL) ===")
+    ready, passed = True, True
+    for key, treat in ((h, "uncovered dropped"), (f"{h}_lp", "scored at last print")):
+        for pname, sel in (("train", lambda r: r["t0"] < split_ms),
+                           ("held", lambda r: r["t0"] >= split_ms)):
+            g = [r for r in blind if r.get(key) is not None and sel(r)]
+            vals = [r[key] for r in g]
+            n, nc = len(g), len({clus[r["pair"]] for r in g})
+            c2 = n >= PREREG_MIN_N and nc >= PREREG_MIN_CLUSTERS
+            ready &= c2
+            if len(g) < 5:
+                print(f"    {treat:<21} {pname:<6} n={n:<4} clusters={nc:<3} too few")
+                passed = False
+                continue
+            med = st.median(vals)
+            ci = cluster_bootstrap_median_ci(vals, [clus[r["pair"]] for r in g])
+            c1 = med > floor           # also carries condition 4: sign in both periods
+            c3 = ci["ci_lo"] > 0
+            passed &= c1 and c2 and c3
+            print(f"    {treat:<21} {pname:<6} n={n:<4} clusters={nc:<3} median {med*100:>+7.2f}%  "
+                  f"CI [{ci['ci_lo']*100:>+7.2f}%, {ci['ci_hi']*100:>+7.2f}%]   "
+                  f"c1 {'ok' if c1 else 'FAIL'}  c2 {'ok' if c2 else 'short'}  c3 {'ok' if c3 else 'FAIL'}")
+    if not ready:
+        return "NOT YET DECIDABLE (condition 2 unmet: keep recording)", False
+    return ("PASS" if passed else "FAIL — the roadmap closes per the pre-registration"), True
 
 
 def main():
@@ -444,11 +505,17 @@ def main():
     print("    !! n_clusters, not n_obs, is the information content. Few clusters")
     print("       means a wide CI no matter how many rows were collected.")
 
-    print(f"\n  VERDICT: {'a cell clears in both periods' if any_clear else 'NOTHING CLEARS'}")
+    print(f"\n  EXPLORATORY: {'a cell clears in both periods' if any_clear else 'NOTHING CLEARS'}"
+          "  (any cohort/horizon/clip at 1x floor; NOT the decision)")
+    verdict, sample_ready = prereg_verdict(blind, split_ms, clus)
+    print(f"\n  PRE-REGISTERED VERDICT: {verdict}")
     if not c1 and m_cov:
         print("  The COVERED cohort is the best case: it is the only one where the")
         print("  dev_has_sold filter could even be applied. It failing is the stronger result.")
     print("  !! Median is the headline. The mean is shown only to expose the tail.")
+    if args.min_n and not sample_ready:
+        print("  !! pre-registered sample conditions not yet met: keep recording.")
+        return 1
     if args.min_n and best_n < args.min_n:
         print(f"  !! {best_n} < --min-n {args.min_n}: not yet a verdict.")
         return 1
