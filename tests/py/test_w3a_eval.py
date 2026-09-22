@@ -212,6 +212,44 @@ class PreregVerdictTests(unittest.TestCase):
             "main() must never call prereg_verdict with anything but the blind cohort",
         )
 
+    def test_FINDING_no_24h_stopping_rule_is_implemented(self):
+        """Not a required-behavior test -- a documented disagreement between
+        the code and docs/designs/post-phase0-plan.md, AMENDMENT 2(d):
+
+            "Stopping rule: if condition 2 is still unmet after 24 hours of
+            covered recording since the cutover, the verdict is FAIL."
+
+        prereg_verdict() has no parameter carrying elapsed time or the
+        cutover instant, and nothing in main() checks wall-clock time
+        against the cutover either (grepped for "24", "hour", "elapsed" and
+        "since_ms" across the whole module: since_ms is only ever a data
+        filter, never compared against a clock). So however long condition
+        2 stays unmet, this code can only ever report "NOT YET DECIDABLE:
+        keep recording" -- never the pre-registered automatic FAIL at the
+        24-hour mark. This test asserts the absence structurally (the
+        function cannot possibly apply a rule it has no inputs for) rather
+        than by trying to fake wall-clock time.
+
+        Practical effect right now: if the live sample never reaches n>=30
+        / n_clusters>=10 in both periods under both treatments, the roadmap
+        stays "NOT YET DECIDABLE" indefinitely unless a human separately
+        tracks elapsed-since-cutover and applies the 24-hour rule by hand.
+        """
+        import inspect
+
+        sig = inspect.signature(w3a.prereg_verdict)
+        self.assertEqual(
+            list(sig.parameters), ["blind", "split_ms", "clus"],
+            "prereg_verdict gained a parameter -- re-check whether it now "
+            "carries elapsed/cutover time before treating this finding as stale",
+        )
+        source = MODULE_PATH.read_text()
+        self.assertNotRegex(
+            source.lower(), r"24\s*h|24\s*\*?\s*60\s*\*?\s*60|stopping rule",
+            "a 24-hour stopping-rule check appears to exist now -- re-verify "
+            "this finding against AMENDMENT 2(d) before treating it as stale",
+        )
+
 
 class ClusterBootstrapMedianCiTests(unittest.TestCase):
     """Item 2: cluster_bootstrap_median_ci."""
