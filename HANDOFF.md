@@ -180,6 +180,13 @@ claiming a role.
 - **2026-09-22:** the previous manager (the W4A agent, possibly "trading-c0") stopped
   without a handoff. trading-63 rebuilt context from git log, TODOS.md, data/w3a_result.txt
   and the running processes, then took the manager role, reporting duty included.
+- **2026-09-22 ~22:00 UTC:** the recorder fix is verified live. Migrated slots peaked at
+  50/50 once (3 of 16 lost in one bin), then settled at 41–44. Past the 45-min mark where
+  the old run died, 13 of 13 target migrations were captured. The clean sample reached 34
+  rows at 55 min. The evaluator now computes the pre-registered verdict itself, including
+  the 24h stopping rule (c70cf7a, 44b1034), with 19 Python tests in tests/py. At the
+  current rate condition 2 should be met around 05:00–06:00 UTC on 2026-09-23. The
+  stopping rule fires at 24h of covered recording.
 - **2026-09-22:** the manager reviewed trading-37's `fix/preexisting-defects` (6 commits)
   and fast-forwarded it into `phase0-strategy-layer` at 2863eab. 352 tests pass and the
   examples build. `get_token_info` is deprecated and refuses to run. The trending and
