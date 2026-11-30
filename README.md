@@ -6,6 +6,38 @@
   High-performance Rust SDK for Axiom Trade - the fastest decentralized exchange aggregator on Solana and Hyperliquid. Built for professional traders, market makers, and DeFi developers who demand speed, reliability, and type safety.
 </div>
 
+## About this fork (axiomtrade-zm)
+
+This is a fork of [vibheksoni/axiomtrade-rs](https://github.com/vibheksoni/axiomtrade-rs) (MIT, original
+license kept). The upstream SDK is unchanged at its base; this fork adds a measurement-first strategy
+layer on top of it. The rest of this README describes the upstream SDK.
+
+**What was added or changed**
+
+- **Strategy layer (Phase 0).** A `recorder` binary that captures the live trade tape to SQLite, and a
+  `trader` binary with a simulator (`trader sim`, `study`) that measures real execution cost and
+  expected return before any capital is risked. New modules: `tape/`, `learn/`, `cost/`, `risk/`,
+  `journal/`, `strategy/`, `browser/` (Chrome-session auth), and `chain/` (env-driven Solana RPC fill
+  lookup).
+- **Recorder fixes.** Migration-priority slots, a fix for a tiered-pool cap leak, an age limit for
+  migrated slots, and a monotonic sleep diagnostic. An optional `--signal-mode` print-only scanner.
+- **Research tooling.** `scripts/w3a_eval.py` and `scripts/w3a_watch.sh` evaluate a pre-registered
+  hypothesis test (cluster-bootstrap CIs, train/held-out split, a 24h stopping rule), with a unittest
+  suite in `tests/py/`. Design docs and decisions are in `docs/designs/` and `TODOS.md`.
+- **Honesty fixes to the SDK.** `get_token_info`, `get_token_analysis`, trending data and
+  `get_trading_limits` no longer return fabricated values; they return real data or an error. Two
+  examples no longer print made-up performance numbers. `validate_token_mint` is deduplicated into
+  `utils::validation`.
+
+**Status.** Research is paused. Phase 0 recorded a No-Go for the original thesis; a successor test is
+pre-registered and waiting on data. See `HANDOFF.md` for the current state and how to resume.
+
+**Running it.** Copy `.env.example` to `.env` and fill it in. `.env`, session tokens, `data/` and
+generated CSVs are gitignored and never committed. Tests: `cargo test --lib` and
+`python3 -m unittest discover tests/py`.
+
+> Not financial advice. This code can place real trades; use at your own risk.
+
 ## Why axiomtrade-rs?
 
 ### Performance First
